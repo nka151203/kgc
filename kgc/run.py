@@ -42,13 +42,12 @@ CDC_DIR = KGC_DIR.parent
 sys.path.insert(0, str(CDC_DIR))
 
 from common.llm import ChatLLM, Embedder, embedding_configured, llm_configured, load_env  # noqa: E402
-from kgc.evaluate import CONSISTENT, evaluate, print_report  # noqa: E402
+from common.evaluate import evaluate, gold_units  # noqa: E402
+from kgc.evaluate import diagnostics, print_report  # noqa: E402
 from kgc.extract import build_extract_prompt, parse_facts  # noqa: E402
 from kgc.graph import DocKG  # noqa: E402
 from kgc.parse import extraction_units, parse_blocks  # noqa: E402
 from kgc.verify import build_verify_prompt, parse_verdicts  # noqa: E402
-
-CONTRADICTION_TYPES = {"TIME_CONFLICT", "PERSON_CONFLICT", "EVENT_CONFLICT", "QUANTITY_CONFLICT", "LOCATION_CONFLICT"}
 
 
 def load_jsonl(path: Path) -> list[dict]:
@@ -101,7 +100,6 @@ def main():
     ap.add_argument("--alias-threshold", type=float, default=0.9, help="embedding cosine to merge entity aliases")
     ap.add_argument("--verify-batch", type=int, default=8, help="candidate pairs per verification request")
     ap.add_argument("--no-embed", action="store_true", help="lexical similarity only, no alias merging")
-    ap.add_argument("--keep-noop-labels", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--eval-only", type=Path, metavar="METRICS_JSON")
     args = ap.parse_args()
@@ -220,36 +218,26 @@ def main():
                                      "ends": rec["ends"], "suspects": rec["suspects"]})
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-    # ---- predictions per paragraph + gold ----
-    units = {}
+    # ---- paragraph predictions: suspect -> its conflict label, otherwise NONE ----
+    preds = {}
     for (d, v), us in doc_units.items():
         for u in us:
             if u["para_idx"] is not None:
-                units[(d, v, u["para_idx"])] = {"gold": set(), "pred": set()}
-    noop, info_loss = [], 0
-    for r in annotations:
-        key = (r["doc_key"], r["rev_new_id"], r["paragraph_idx"])
-        if key not in units:
-            continue
-        if r["error_type"] == "INFO_LOSS":
-            info_loss += 1
-        elif r["error_type"] in CONTRADICTION_TYPES:
-            if r["text_old"] == r["text_new"] and not args.keep_noop_labels:
-                noop.append(f"{r['doc_key']}/{r['rev_new_id']}/p{r['paragraph_idx']}/{r['error_type']}")
-            else:
-                units[key]["gold"].add(r["error_type"])
+                preds[(d, v, u["para_idx"])] = set()
     for p in verified:
         for s in p["suspects"]:
-            units[(p["doc"], p["ver"], s)]["pred"].add(f"{p['type']}_CONFLICT")
-    for u in units.values():
-        u["gold"] = u["gold"] or {CONSISTENT}
-        u["pred"] = u["pred"] or {CONSISTENT}
+            preds[(p["doc"], p["ver"], s)].add(f"{p['type']}_CONFLICT")
+    preds = {k: (labs or {"NONE"}) for k, labs in preds.items()}
     with (out_dir / "predictions.jsonl").open("w", encoding="utf-8") as f:
-        for (d, v, p), u in sorted(units.items()):
-            f.write(json.dumps({"doc_key": d, "version": v, "para_idx": p, "gold": sorted(u["gold"]),
-                                "pred": sorted(u["pred"])}, ensure_ascii=False) + "\n")
+        for (d, v, p), labs in sorted(preds.items()):
+            f.write(json.dumps({"doc_key": d, "version": v, "paragraph_idx": p, "pred": sorted(labs)},
+                               ensure_ascii=False) + "\n")
 
-    report = evaluate(units, verified, doc_versions)
+    # ---- standard HKGC evaluation (synthetic versions) + setting-B diagnostics ----
+    gold = gold_units(annotations)
+    report = evaluate(gold, {k: v for k, v in preds.items() if k[1] != "v0"})
+    v0_flagged = sum(1 for k, labs in preds.items() if k[1] == "v0" and labs != {"NONE"})
+    report["diagnostics"] = diagnostics(gold, verified, doc_versions, v0_flagged)
     report["run"] = {
         "llm_model": os.environ.get("LLM_MODEL_NAME"),
         "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME") if use_embed else None,
@@ -257,8 +245,7 @@ def main():
         "extraction_units": len(jobs), "facts": sum(len(k.facts) for k in kgs.values()),
         "candidate_pairs": n_candidates, "verified_contradictions": len(verified),
         "extraction_parse_failures": n_extract_fail, "verify_parse_failures": n_verify_fail,
-        "request_failures": n_request_fail, "gold_info_loss_excluded": info_loss,
-        "noop_conflict_labels_dropped": noop,
+        "request_failures": n_request_fail,
         "params": {k: getattr(args, k) for k in ("top_k", "max_pairs", "sim_threshold", "alias_threshold",
                                                  "verify_batch", "no_embed")},
     }

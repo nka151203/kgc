@@ -8,7 +8,8 @@ CDC/
 ├── dataset/
 │   └── data/                 # bản copy đầy đủ HKGC dataset_synth (65 bài, dùng toàn bộ để eval)
 ├── common/
-│   └── llm.py                # client LLM/embedding dùng chung + đếm request/token
+│   ├── llm.py                # client LLM/embedding dùng chung + đếm request/token
+│   └── evaluate.py           # chấm điểm chuẩn theo annotation HKGC (mọi phương pháp)
 ├── kgc/                      # phương pháp KG (thiết lập B: mâu thuẫn nội tại của vk)
 ├── baseline/
 │   └── wikistar/
@@ -66,7 +67,6 @@ Các tuỳ chọn hay dùng:
 | `--workers` | `4` | số request LLM song song |
 | `--limit-docs N` | — | chỉ chạy N bài đầu |
 | `--dry-run` | tắt | dựng prompt, ghi `prompts.jsonl`, không gọi LLM |
-| `--keep-noop-labels` | tắt | giữ các nhãn conflict mà văn bản không đổi (mặc định tính là `NONE`, xem *Lưu ý về dữ liệu*) |
 | `--lenient-parse` | tắt | parse lại theo khối `{...}` cuối nếu parser WikiSTAR thất bại (**lệch khỏi WikiSTAR**, chỉ dùng để so sánh) |
 | `--title-threshold` / `--content-threshold` / `--lookback` | `0.8` / `0.99` / `1000` | ngưỡng linking của WikiSTAR |
 
@@ -79,6 +79,7 @@ Trong `CDC/result/wikistar/<model>/`:
 | File | Nội dung |
 |---|---|
 | `predictions.jsonl` | mỗi section có thay đổi một dòng: kiểu match của linking, section được ghép làm bản trước, response gốc, nhãn đã parse, `Pred_Names` |
+| `paragraph_predictions.jsonl` | dự đoán đã chiếu xuống từng đoạn văn HKGC (đơn vị chấm điểm) |
 | `metrics.json` | toàn bộ chỉ số đánh giá + thông tin lần chạy |
 | `llm_cache.jsonl` | cache response |
 | `prompts.jsonl` | chỉ có khi `--dry-run` |
@@ -91,23 +92,28 @@ Báo cáo được in ra ở cuối mỗi lần chạy. Để in lại từ mộ
 python CDC/baseline/wikistar/run.py --eval-only CDC/result/wikistar/<model>/metrics.json
 ```
 
-Báo cáo gồm:
+Báo cáo gồm phần **chấm chuẩn theo annotation HKGC** (mục *Chấm điểm chuẩn* bên dưới), thông tin lần chạy và **LLM usage**.
 
-- **Section level (error_type)**: P/R/F1 từng nhãn (`TIME_CONFLICT`, `PERSON_CONFLICT`, `EVENT_CONFLICT`, `QUANTITY_CONFLICT`, `LOCATION_CONFLICT`, `INFO_LOSS`, `NO_CHANGE`), exact match, macro-F1 (tất cả nhãn / chỉ nhãn conflict), micro-F1 nhãn conflict, và binary F1 (có conflict hay không).
-- **Section level (semantic_transition)**: gộp nhãn thành `CONTRADICTION` / `DELETE` / `NO_CHANGE`.
-- **Document level**: gộp theo `(doc, version)`.
-- **Section level by version**: tách theo v1, v2, v3.
-- **LLM usage**: số request LLM và tổng token vào/ra (xem mục "Đo chi phí LLM" bên dưới).
+### Cách WikiSTAR được chấm
 
-### Cách chấm
+WikiSTAR gán nhãn cho cả section, còn HKGC gán nhãn từng đoạn văn. Nhãn của section được chiếu xuống các đoạn văn của nó (`project_to_paragraphs` trong `run.py`):
 
-HKGC gán nhãn theo đoạn văn, còn WikiSTAR gán nhãn theo section. Vì vậy nhãn gold được gộp lên mức `(doc, version, section)`: tập các nhãn conflict trong section, hoặc `NO_CHANGE` nếu không có (`NONE` và `PARAPHRASE` đều tính là `NO_CHANGE`, khớp với nhãn 11 của template WikiSTAR). Section không thay đổi thì WikiSTAR không gửi cho LLM và được tính là dự đoán `NO_CHANGE`. Response không parse được cũng tính là `NO_CHANGE`; số lần parse lỗi được ghi trong `metrics.json` (`run.parse_failures`).
+| Đoạn văn | Dự đoán |
+|---|---|
+| giống hệt nhau ở `v0` và `vk` | `NONE` |
+| có thay đổi, section được gán nhãn conflict | tập nhãn của section |
+| có thay đổi, section được gán nhãn 11 (sửa nhưng không thay đổi nội dung) | `PARAPHRASE` |
+| có thay đổi nhưng section không được gửi cho LLM (ví dụ section trùng tên bị ghi đè) | `NONE` |
+
+Mọi đoạn có thay đổi trong cùng section nhận chung tập nhãn của section: đó là độ chi tiết của WikiSTAR, và bộ chấm tính FP cho mỗi nhãn sai. Response không parse được tính là nhãn 11.
+
+Trần điểm của WikiSTAR khi LLM trả lời đúng hoàn toàn ở mức section (kiểm tra bằng oracle): accuracy 0.991, micro-F1 conflict 0.973 trên v1–v3. Phần thiếu đến từ 12 dòng có nhãn conflict nhưng văn bản không đổi và 2 đoạn thuộc section trùng tên.
 
 ### Lưu ý về dữ liệu
 
 Bài toán training-free nên **toàn bộ 65 bài đều dùng để đánh giá**; trường `split` trong annotation bị bỏ qua.
 
-HKGC có 13 dòng gán nhãn conflict nhưng `text_old == text_new` (thay đổi không được áp vào file; 12 dòng thuộc v1–v3). Không phương pháp nào phát hiện được, nên mặc định các nhãn này được tính là `NONE`. Danh sách nằm trong `metrics.json` → `run.noop_conflict_labels_dropped`. Thêm `--keep-noop-labels` để giữ nguyên nhãn gốc.
+HKGC có 13 dòng gán nhãn conflict nhưng `text_old == text_new` (12 dòng thuộc v1–v3). Các dòng này **được giữ nguyên trong gold** như annotation; số lượng được báo trong `metrics.json` → `data_notes`.
 
 ## KGC: phát hiện mâu thuẫn bên trong vk bằng KG (thiết lập B)
 
@@ -132,14 +138,13 @@ python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/metrics.json
 
 Tuỳ chọn: `--top-k` (ứng viên mỗi fact, mặc định 3), `--max-pairs` (cặp mỗi tài liệu, 80), `--sim-threshold` (0.5), `--alias-threshold` (0.9), `--verify-batch` (cặp mỗi request, 8), `--no-embed` (chỉ dùng độ giống từ vựng).
 
-**Đánh giá** (`kgc/evaluate.py`):
+**Đánh giá:** chấm chuẩn theo annotation HKGC (mục *Chấm điểm chuẩn*), giống mọi phương pháp. Đoạn đáng nghi nhận nhãn conflict của cặp, các đoạn còn lại là `NONE`. Thiết lập B chỉ nhìn `vk` nên **không thể** dự đoán `PARAPHRASE` hay `INFO_LOSS`; các nhãn đó được chấm như annotation (bị tính là sai), không bị loại.
 
-- Gold là các đoạn mang nhãn `TIME/PERSON/EVENT/QUANTITY/LOCATION_CONFLICT`. `INFO_LOSS` bị loại vì chỉ nhìn `vk` thì không thấy nội dung đã bị xóa. Nhãn có văn bản không đổi cũng bị loại, như ở baseline.
-- **Paragraph strict**: đoạn bị gắn là đáng nghi so với gold (P/R/F1 từng nhãn, macro trên các nhãn có mẫu, micro, binary).
-- **Pair lenient**: cặp được xác minh là đúng nếu chạm một đoạn gold (có thêm biến thể yêu cầu đúng loại). Lý do: chỉ có `vk` thì không phải lúc nào cũng biết bên nào là bên bị sửa.
-- **Side accuracy**: trong các cặp đúng, tỉ lệ chọn đúng bên bị sửa.
+Thêm phần **chẩn đoán riêng của thiết lập B** (`kgc/evaluate.py`), tính trên nhãn gốc:
+
+- **Pair lenient**: cặp được xác minh là đúng nếu chạm một đoạn mang nhãn contradiction (có biến thể yêu cầu đúng loại).
+- **Side accuracy**: trong các cặp đúng, tỉ lệ chọn đúng đoạn bị sửa làm bên đáng nghi.
 - **Document**: `vk` có mâu thuẫn hay không. Với `--include-v0`: số báo động giả trên bài gốc.
-- **LLM usage**: như mọi phương pháp khác.
 
 Kết quả ghi vào `CDC/result/kgc/<model>/`: `facts.jsonl`, `pairs.jsonl` (cặp, phán quyết, bên đáng nghi), `predictions.jsonl`, `metrics.json`, `llm_cache.jsonl`.
 
@@ -172,3 +177,19 @@ Các trường trong `metrics.json` → `llm_usage` (**không tính request embe
 | `requests_without_usage` | số response API không trả `usage`; khác 0 nghĩa là tổng token bị thiếu |
 
 Token lấy từ trường `usage` mà API trả về, được lưu kèm trong cache. Vì vậy chạy lại (lấy từ cache) vẫn báo đúng chi phí của phương pháp, còn `api_calls_this_run` cho biết lần đó thực sự tốn bao nhiêu request. Token của từng request cũng có trong `predictions.jsonl` (trường `Usage`).
+
+## Chấm điểm chuẩn (áp dụng cho mọi phương pháp)
+
+`common/evaluate.py` chấm **đúng theo annotation HKGC**, không gộp và không bỏ đơn vị hay nhãn nào:
+
+- **Đơn vị**: mỗi dòng annotation = `(doc_key, rev_new_id, paragraph_idx)`; mặc định v1–v3 của 65 bài, tức 1632 đơn vị.
+- **Gold**: `error_type` (8 nhãn: `NONE`, `PARAPHRASE`, `TIME/PERSON/EVENT/QUANTITY/LOCATION_CONFLICT`, `INFO_LOSS`) và `semantic_transition` (`NO_CHANGE`, `CONTRADICTION`, `DELETE`) lấy nguyên từ dữ liệu.
+- **Dự đoán**: mỗi phương pháp trả về một tập nhãn `error_type` cho mỗi đơn vị; đơn vị không có dự đoán tính là `NONE`. Chấm theo tập so với nhãn gold duy nhất: mỗi nhãn dự đoán sai bị tính một FP, `accuracy` yêu cầu tập dự đoán đúng bằng `{gold}`.
+- **Chỉ số**: P/R/F1 từng nhãn, accuracy, macro-F1 (8 nhãn), macro-F1 và micro-F1 trên 6 nhãn conflict, conflict detection (có nhãn conflict hay không), cùng các chỉ số đó cho `semantic_transition` và theo từng version.
+
+Một phương pháp mới chỉ cần tạo `preds = {(doc_key, rev_new_id, paragraph_idx): {nhãn, ...}}` rồi gọi:
+
+```python
+from common.evaluate import evaluate, gold_units, print_standard_report
+report = evaluate(gold_units(annotations), preds)
+```

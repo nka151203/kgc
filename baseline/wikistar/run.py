@@ -46,10 +46,11 @@ Adapted, because the data/infra differ:
 
 Evaluation
 ----------
-WikiSTAR labels whole sections, HKGC annotates paragraphs. Gold paragraph labels
-are therefore aggregated to (doc, version, section): the set of conflict labels
-among the section's paragraphs, or {NO_CHANGE} if there is none. A section that
-WikiSTAR never sends to the LLM (unchanged) is predicted {NO_CHANGE}.
+The HKGC annotation is used as is (common/evaluate.py): one unit per annotated
+paragraph, its error_type and semantic_transition as gold. WikiSTAR labels
+whole sections, so its section labels are projected onto the paragraphs (see
+``project_to_paragraphs``): unchanged paragraph -> NONE, changed paragraph ->
+its section's conflict labels, or PARAPHRASE if the section got label 11.
 
 Usage
 -----
@@ -69,7 +70,7 @@ import math
 import os
 import re
 import sys
-from collections import Counter, defaultdict
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -82,6 +83,7 @@ TAXONOMY_DIR = BASELINE_DIR / "taxonomy"
 
 sys.path.insert(0, str(BASELINE_DIR))
 sys.path.insert(0, str(CDC_DIR))
+from common.evaluate import evaluate, gold_units, print_standard_report  # noqa: E402
 from common.llm import (ChatLLM, Embedder, embedding_configured, llm_configured,  # noqa: E402
                         load_env, print_llm_usage)
 from wikistar_src.create_prompt import create_prompt, create_prompt_for_first_time_section  # noqa: E402
@@ -90,12 +92,6 @@ from wikistar_src.parsers import parse_prompt as _ws_parse_prompt  # noqa: E402
 CHANGED_CONTENT = "Changed Content"  # wiki_pipeline/constants.py
 NO_CHANGE_LABEL = 11                 # hard-coded in the WikiSTAR template and parser
 NO_CHANGE = "NO_CHANGE"
-NON_CONFLICT_TYPES = {"NONE", "PARAPHRASE"}
-TRANSITION = {  # HKGC error_type -> semantic_transition
-    "TIME_CONFLICT": "CONTRADICTION", "PERSON_CONFLICT": "CONTRADICTION",
-    "EVENT_CONFLICT": "CONTRADICTION", "QUANTITY_CONFLICT": "CONTRADICTION",
-    "LOCATION_CONFLICT": "CONTRADICTION", "INFO_LOSS": "DELETE", NO_CHANGE: NO_CHANGE,
-}
 
 
 # --------------------------------------------------------------------------- #
@@ -394,72 +390,50 @@ def read_revision(data_dir: Path, doc_key: str, rev_id: str) -> str:
     return (data_dir / "revisions" / doc_key / name).read_text(encoding="utf-8")
 
 
-def gold_section_of(paragraph: str, v0_sections: dict, fallback: str) -> str:
-    """Section (as WikiSTAR splits v0) whose content contains the paragraph."""
+def section_of(paragraph: str, sections: dict) -> str | None:
+    """Title of the WikiSTAR section (as split by ``extract_sections_with_content``)
+    whose content contains the paragraph, or None."""
     needle = paragraph.strip()
-    for title, info in v0_sections.items():
-        if needle and needle in info["content"]:
+    if not needle:
+        return None
+    for title, info in sections.items():
+        if needle in info["content"]:
             return title
-    return fallback.split("\n")[0].split("/")[0].strip()
+    return None
 
 
 # --------------------------------------------------------------------------- #
-# Evaluation
+# Evaluation: project section predictions onto the HKGC paragraph units
 # --------------------------------------------------------------------------- #
-def _prf(tp, fp, fn):
-    p = tp / (tp + fp) if tp + fp else 0.0
-    r = tp / (tp + fn) if tp + fn else 0.0
-    f = 2 * p * r / (p + r) if p + r else 0.0
-    return {"precision": round(p, 4), "recall": round(r, 4), "f1": round(f, 4), "tp": tp, "fp": fp, "fn": fn}
-
-
-def multilabel_scores(pairs: list[tuple[set, set]], labels: list[str]) -> dict:
-    per = {}
-    for lab in labels:
-        tp = sum(1 for g, p in pairs if lab in g and lab in p)
-        fp = sum(1 for g, p in pairs if lab not in g and lab in p)
-        fn = sum(1 for g, p in pairs if lab in g and lab not in p)
-        per[lab] = _prf(tp, fp, fn)
-    conflict_labels = [l for l in labels if l != NO_CHANGE]
-    micro = _prf(sum(per[l]["tp"] for l in conflict_labels),
-                 sum(per[l]["fp"] for l in conflict_labels),
-                 sum(per[l]["fn"] for l in conflict_labels))
-    return {
-        "n_units": len(pairs),
-        "exact_match": round(sum(g == p for g, p in pairs) / len(pairs), 4) if pairs else 0.0,
-        "macro_f1_all_labels": round(sum(per[l]["f1"] for l in labels) / len(labels), 4),
-        "macro_f1_conflict_labels": round(sum(per[l]["f1"] for l in conflict_labels) / len(conflict_labels), 4),
-        "micro_conflict_labels": micro,
-        "per_label": per,
-    }
-
-
-def evaluate(units: dict, label_names: list[str]) -> dict:
-    """units: {(doc, ver, section): {"gold": set, "pred": set}}"""
-    pairs = [(u["gold"], u["pred"]) for u in units.values()]
-    report = {"section_level": multilabel_scores(pairs, label_names)}
-
-    binary = [({"CONFLICT"} if g != {NO_CHANGE} else set(), {"CONFLICT"} if p != {NO_CHANGE} else set()) for g, p in pairs]
-    report["section_level"]["binary_any_change"] = multilabel_scores(binary, ["CONFLICT"])["per_label"]["CONFLICT"]
-
-    trans = [({TRANSITION[x] for x in g}, {TRANSITION[x] for x in p}) for g, p in pairs]
-    report["section_level_transition"] = multilabel_scores(trans, ["CONTRADICTION", "DELETE", NO_CHANGE])
-
-    doc = defaultdict(lambda: {"gold": set(), "pred": set()})
-    for (d, v, _), u in units.items():
-        doc[(d, v)]["gold"] |= u["gold"] - {NO_CHANGE}
-        doc[(d, v)]["pred"] |= u["pred"] - {NO_CHANGE}
-    doc_pairs = [(u["gold"] or {NO_CHANGE}, u["pred"] or {NO_CHANGE}) for u in doc.values()]
-    report["document_level"] = multilabel_scores(doc_pairs, label_names)
-
-    by_version = defaultdict(list)
-    for (d, v, _), u in units.items():
-        by_version[v].append((u["gold"], u["pred"]))
-    report["section_level_by_version"] = {
-        v: {k: s[k] for k in ("n_units", "exact_match", "macro_f1_conflict_labels", "micro_conflict_labels")}
-        for v, s in ((v, multilabel_scores(p, label_names)) for v, p in sorted(by_version.items()))
-    }
-    return report
+def project_to_paragraphs(annotations: list[dict], pred_by_section: dict, sections: dict) -> dict:
+    """WikiSTAR labels sections; HKGC annotates paragraphs. For each annotated
+    paragraph (doc, vk, paragraph_idx):
+      * paragraph text identical in v0 and vk         -> {NONE}
+      * changed, its section labelled with conflicts  -> that label set
+      * changed, its section labelled 11 (no
+        meaningful change, i.e. an edit without
+        factual change)                               -> {PARAPHRASE}
+      * changed, but its section was never sent
+        (e.g. lost to a duplicate section title)      -> {NONE}
+    All changed paragraphs of a section receive the section's labels: that is
+    WikiSTAR's granularity, and the scorer charges a false positive for every
+    wrong label."""
+    preds = {}
+    for a in annotations:
+        key = (a["doc_key"], a["rev_new_id"], int(a["paragraph_idx"]))
+        if a["text_old"] == a["text_new"]:
+            preds[key] = {"NONE"}
+            continue
+        sec = (section_of(a["text_new"], sections[(a["doc_key"], a["rev_new_id"])])
+               or section_of(a["text_old"], sections[(a["doc_key"], "v0")]))
+        names = pred_by_section.get((a["doc_key"], a["rev_new_id"], sec))
+        if names is None:
+            preds[key] = {"NONE"}
+        elif names == {NO_CHANGE}:
+            preds[key] = {"PARAPHRASE"}
+        else:
+            preds[key] = set(names)
+    return preds
 
 
 def print_report(report: dict) -> None:
@@ -470,31 +444,7 @@ def print_report(report: dict) -> None:
           f"docs={run.get('docs')}  sections_sent={run.get('sections_sent')}")
     print(f"match_types={run.get('match_types')}  parse_failures={run.get('parse_failures')}  "
           f"request_failures={run.get('request_failures')}  lenient_parse={run.get('lenient_parse')}")
-    dropped = run.get("noop_conflict_labels_dropped")
-    if dropped:
-        print(f"gold labels dropped as unapplied edits (text_old == text_new): {len(dropped)}")
-
-    def block(title: str, s: dict) -> None:
-        print(f"\n--- {title} ---")
-        print(f"units={s['n_units']}  exact_match={s['exact_match']:.4f}  "
-              f"macro_f1(all)={s['macro_f1_all_labels']:.4f}  macro_f1(conflict)={s['macro_f1_conflict_labels']:.4f}  "
-              f"micro_f1(conflict)={s['micro_conflict_labels']['f1']:.4f}")
-        print(f"  {'label':18s} {'P':>6s} {'R':>6s} {'F1':>6s}   tp   fp   fn")
-        for lab, m in s["per_label"].items():
-            print(f"  {lab:18s} {m['precision']:6.3f} {m['recall']:6.3f} {m['f1']:6.3f} "
-                  f"{m['tp']:4d} {m['fp']:4d} {m['fn']:4d}")
-
-    sec = report["section_level"]
-    block("Section level (error_type)", sec)
-    b = sec["binary_any_change"]
-    print(f"  binary any-conflict: P={b['precision']:.3f} R={b['recall']:.3f} F1={b['f1']:.3f}")
-    block("Section level (semantic_transition)", report["section_level_transition"])
-    block("Document level (doc, version)", report["document_level"])
-    print("\n--- Section level by version ---")
-    for v, s in report["section_level_by_version"].items():
-        print(f"  {v}: units={s['n_units']}  exact_match={s['exact_match']:.4f}  "
-              f"macro_f1(conflict)={s['macro_f1_conflict_labels']:.4f}  micro_f1(conflict)={s['micro_conflict_labels']['f1']:.4f}")
-
+    print_standard_report(report)
     print_llm_usage(report.get("llm_usage"))
 
 
@@ -515,8 +465,6 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="build prompts only, no LLM calls")
     ap.add_argument("--lenient-parse", action="store_true",
                     help="deviation from WikiSTAR: retry parsing on the last {...} block")
-    ap.add_argument("--keep-noop-labels", action="store_true",
-                    help="keep gold conflict labels whose text is unchanged (by default they count as NONE)")
     ap.add_argument("--eval-only", type=Path, metavar="METRICS_JSON",
                     help="print the report of a finished run (its metrics.json) and exit")
     args = ap.parse_args()
@@ -539,7 +487,6 @@ def main():
     taxonomy_first_time = create_taxonomy(TAXONOMY_DIR / "taxonomy_first_time.csv")
     num_to_name = {n: t["category"] for n, t in taxonomy.items()}
     num_to_name[NO_CHANGE_LABEL] = NO_CHANGE
-    label_names = [num_to_name[n] for n in sorted(taxonomy)] + [NO_CHANGE]
 
     annotations = [r for r in load_jsonl(find_annotations(args.data)) if r["rev_new_id"] in args.versions]
     doc_keys = sorted({r["doc_key"] for r in annotations})
@@ -557,15 +504,17 @@ def main():
 
     # ---- stages 1-3 per (doc, version) ----
     all_rows: list[dict] = []
-    v0_sections_by_doc: dict = {}
+    sections: dict = {}  # (doc, rev) -> WikiSTAR sections, used to place paragraphs
     match_stats = Counter()
     for doc_key in doc_keys:
         v0_text = read_revision(args.data, doc_key, "v0")
-        v0_sections_by_doc[doc_key] = extract_sections_with_content(v0_text)
+        sections[(doc_key, "v0")] = extract_sections_with_content(v0_text)
         for ver in args.versions:
+            vk_text = read_revision(args.data, doc_key, ver)
+            sections[(doc_key, ver)] = extract_sections_with_content(vk_text)
             revisions = [
                 {"rev_id": "v0", "timestamp": 0, "user": "original", "text": v0_text},
-                {"rev_id": ver, "timestamp": 1, "user": "synthetic", "text": read_revision(args.data, doc_key, ver)},
+                {"rev_id": ver, "timestamp": 1, "user": "synthetic", "text": vk_text},
             ]
             history = build_section_history(revisions)  # already chronological
             linker = FlexibleRevisionLinker(embed_fn, args.title_threshold, args.content_threshold, args.lookback)
@@ -636,32 +585,18 @@ def main():
     if args.dry_run:
         return
 
-    # ---- gold per section and metrics ----
-    units = defaultdict(lambda: {"gold": set(), "pred": {NO_CHANGE}})
-    noop_labels: list[str] = []
-    for a in annotations:
-        sec = gold_section_of(a["text_old"], v0_sections_by_doc[a["doc_key"]], a["section"])
-        unit = units[(a["doc_key"], a["rev_new_id"], sec)]
-        if a["error_type"] not in NON_CONFLICT_TYPES:
-            # Label noise in HKGC: a conflict label whose edit was never applied
-            # (text_old == text_new) cannot be detected by any method.
-            if a["text_old"] == a["text_new"] and not args.keep_noop_labels:
-                noop_labels.append(f"{a['doc_key']}/{a['rev_new_id']}/{sec}/{a['error_type']}")
-                continue
-            unit["gold"].add(a["error_type"])
-    for key, names in pred_by_unit.items():
-        units[key]["pred"] = names
-    for u in units.values():
-        if not u["gold"]:
-            u["gold"] = {NO_CHANGE}
-
-    report = evaluate(units, label_names)
+    # ---- paragraph-level predictions and the standard HKGC evaluation ----
+    para_preds = project_to_paragraphs(annotations, pred_by_unit, sections)
+    with (out_dir / "paragraph_predictions.jsonl").open("w", encoding="utf-8") as f:
+        for (d, v, p), labs in sorted(para_preds.items()):
+            f.write(json.dumps({"doc_key": d, "version": v, "paragraph_idx": p, "pred": sorted(labs)},
+                               ensure_ascii=False) + "\n")
+    report = evaluate(gold_units(annotations), para_preds)
     report["run"] = {
         "llm_model": os.environ.get("LLM_MODEL_NAME"), "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME"),
         "versions": args.versions, "docs": len(doc_keys), "sections_sent": len(all_rows),
         "match_types": dict(match_stats), "parse_failures": n_parse_fail, "request_failures": n_request_fail,
         "lenient_parse": args.lenient_parse, "title_threshold": args.title_threshold,
-        "noop_conflict_labels_dropped": noop_labels,
         "content_threshold": args.content_threshold, "lookback": args.lookback,
     }
     report["llm_usage"] = llm.usage.to_dict()
