@@ -1,8 +1,23 @@
 """
-KGC, setting B: detect contradictions *inside* a synthetic revision vk, without
-access to v0, by retrieving related facts through a document knowledge graph.
+KGC: conflict detection between revisions with a knowledge graph of facts.
 
-Pipeline per (doc, vk):
+Setting A (default, same input as the WikiSTAR baseline: v0 and vk; can output
+all 8 HKGC labels). Per (doc, vk):
+  1. diff     : paragraphs whose text is unchanged -> NONE (no LLM)
+  2. extract  : one LLM call per changed paragraph side (old text, new text)
+                -> facts; old texts recur across versions and hit the cache
+  3. KG       : old+new facts of the paragraph in one DocKG (aliases merged),
+                old facts aligned one-to-one with new facts (kgc/compare.py)
+  4. compare  : value differs -> change candidate; old fact lost -> removal
+                candidate; no candidate -> PARAPHRASE (no LLM)
+  5. verify   : one LLM call per paragraph with candidates: same / changed
+                (+ type) / removed
+  6. predict  : changed -> {TYPE}_CONFLICT; else removed -> INFO_LOSS;
+                else PARAPHRASE
+
+Setting B (--setting B): detect contradictions *inside* a synthetic revision
+vk, without access to v0, by retrieving related facts through a document
+knowledge graph. Per (doc, vk):
   1. units    : eligible paragraphs (HKGC segmentation) + tables/infobox
   2. extract  : one LLM call per unit -> atomic facts (subject, relation, object,
                 type, time, evidence) with provenance
@@ -20,11 +35,15 @@ Only candidate pairs reach the verifier, never the whole document. LLM requests
 and tokens are counted by common/llm.py (embedding requests are not).
 
 Usage
-  python CDC/kgc/run.py --dry-run           # units and request estimate, no API
+  python CDC/kgc/run.py --dry-run           # setting A: request estimate, no API
   python CDC/kgc/run.py --limit-docs 2      # quick check
-  python CDC/kgc/run.py                     # all 65 articles, v1 v2 v3
-  python CDC/kgc/run.py --include-v0        # also run on originals (false alarms)
-  python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/metrics.json
+  python CDC/kgc/run.py                     # setting A, all 65 articles, v1 v2 v3
+  python CDC/kgc/run.py --setting B         # setting B (vk only)
+  python CDC/kgc/run.py --setting B --include-v0   # B also on originals (false alarms)
+  python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/setting_A/metrics.json
+
+Outputs go to CDC/result/kgc/<model>/setting_<A|B>/; the LLM cache
+CDC/result/kgc/<model>/llm_cache.jsonl is shared by both settings.
 """
 from __future__ import annotations
 
@@ -43,11 +62,12 @@ sys.path.insert(0, str(CDC_DIR))
 
 from common.llm import ChatLLM, Embedder, embedding_configured, llm_configured, load_env  # noqa: E402
 from common.evaluate import evaluate, gold_units  # noqa: E402
-from kgc.evaluate import diagnostics, print_report  # noqa: E402
+from kgc.compare import compare_paragraph, embed_strings  # noqa: E402
+from kgc.evaluate import diagnostics, diagnostics_a, print_report  # noqa: E402
 from kgc.extract import build_extract_prompt, parse_facts  # noqa: E402
-from kgc.graph import DocKG  # noqa: E402
+from kgc.graph import DocKG, norm  # noqa: E402
 from kgc.parse import extraction_units, parse_blocks  # noqa: E402
-from kgc.verify import build_verify_prompt, parse_verdicts  # noqa: E402
+from kgc.verify import build_compare_prompt, build_verify_prompt, parse_compare, parse_verdicts  # noqa: E402
 
 
 def load_jsonl(path: Path) -> list[dict]:
@@ -85,16 +105,151 @@ def run_pool(fn, jobs: list, workers: int, label: str) -> list:
     return results
 
 
+def run_a(args, annotations, doc_keys, titles, use_embed, base_dir, out_dir):
+    """Setting A: v0 vs vk, fact-level comparison of each changed paragraph."""
+    # ---- 1. paragraphs and diff (exact text, the same criterion as WikiSTAR's fetch) ----
+    para_new = defaultdict(dict)
+    for r in annotations:
+        para_new[(r["doc_key"], r["rev_new_id"])][r["paragraph_idx"]] = r["text_new"]
+    paragraphs = []          # every eligible paragraph of every (doc, vk)
+    for d in doc_keys:
+        v0_blocks = parse_blocks((args.data / "revisions" / d / "v0_original.md").read_text(encoding="utf-8"))
+        v0_units = [u for u in extraction_units(v0_blocks) if u["kind"] == "paragraph"]
+        for v in args.versions:
+            new_texts = para_new[(d, v)]
+            for u in v0_units:
+                new = new_texts.get(u["para_idx"], u["text"]).strip()
+                paragraphs.append({"key": (d, v, u["para_idx"]), "section": u["section"],
+                                   "old": u, "new": dict(u, text=new), "changed": new != u["text"]})
+    changed = [p for p in paragraphs if p["changed"]]
+
+    # ---- 2. extraction jobs: old and new side of each changed paragraph ----
+    jobs, job_index = [], {}
+    for p in changed:
+        title = titles[p["key"][0]]
+        for side in ("old", "new"):
+            prompt = build_extract_prompt(title, p[side])
+            if prompt not in job_index:
+                job_index[prompt] = len(jobs)
+                jobs.append((p[side], prompt))
+            p[f"{side}_job"] = job_index[prompt]
+    print(f"[prep] {len(paragraphs)} paragraphs, {len(changed)} changed (unchanged -> NONE, no LLM); "
+          f"{len(jobs)} distinct extraction requests")
+    if args.dry_run:
+        with (out_dir / "extract_prompts.jsonl").open("w", encoding="utf-8") as f:
+            for u, prompt in jobs:
+                f.write(json.dumps({"loc": u["loc"], "prompt": prompt}, ensure_ascii=False) + "\n")
+        print(f"[dry-run] extraction requests: {len(jobs)}; verification requests: at most {len(changed)} "
+              f"(one per changed paragraph with candidates). Prompts: {out_dir / 'extract_prompts.jsonl'}")
+        return
+
+    llm = ChatLLM(base_dir / "llm_cache.jsonl")
+    embed_fn = CachedEmbedder(Embedder()) if use_embed else None
+    raw = run_pool(lambda job: llm.complete(job[1]), jobs, args.workers, "extract")
+    facts_of, n_request_fail, n_extract_fail = [], 0, 0
+    for (u, _), res in zip(jobs, raw):
+        if isinstance(res, Exception):
+            n_request_fail += 1
+            facts_of.append([])
+            continue
+        facts = parse_facts(res[0], u)
+        if facts is None:
+            n_extract_fail += 1
+        facts_of.append(facts or [])
+
+    # ---- 3-4. KG per changed paragraph: align old/new facts, find candidates ----
+    if embed_fn is not None:   # warm the cache in large batches
+        embed_fn([s for fs in facts_of for s in embed_strings(fs)])
+    verify_jobs = []
+    for p in changed:
+        facts, cands = compare_paragraph(facts_of[p["old_job"]], facts_of[p["new_job"]],
+                                         p["old"]["text"], p["new"]["text"], embed_fn,
+                                         args.alias_threshold, args.align_threshold, args.max_candidates)
+        p["facts"], p["candidates"] = facts, cands
+        if cands:
+            verify_jobs.append((p, build_compare_prompt(titles[p["key"][0]], p["section"], facts, cands,
+                                                        p["new"]["text"])))
+    print(f"[kg] {len(verify_jobs)} of {len(changed)} changed paragraphs have candidates -> verification")
+
+    # ---- 5. verification ----
+    raw = run_pool(lambda job: llm.complete(job[1]), verify_jobs, args.workers, "verify")
+    n_verify_fail = 0
+    for (p, _), res in zip(verify_jobs, raw):
+        if isinstance(res, Exception):
+            n_request_fail += 1
+            continue
+        verdicts = parse_compare(res[0], len(p["candidates"]))
+        if verdicts is None:
+            n_verify_fail += 1
+            continue
+        for c, vd in zip(p["candidates"], verdicts):
+            c.update(vd)
+
+    # ---- 6. paragraph predictions ----
+    preds, records = {}, []
+    with (out_dir / "predictions.jsonl").open("w", encoding="utf-8") as f:
+        for p in paragraphs:
+            if not p["changed"]:
+                preds[p["key"]] = {"NONE"}
+                continue
+            cands = p["candidates"]
+            types = {f"{c['type']}_CONFLICT" for c in cands if c.get("status") == "changed" and c.get("type")}
+            if types:
+                labs = types
+            elif any(c.get("status") == "removed" for c in cands):
+                labs = {"INFO_LOSS"}
+            else:
+                labs = {"PARAPHRASE"}
+            preds[p["key"]] = labs
+            facts = p["facts"]
+            rec = {"key": p["key"], "pred": sorted(labs),
+                   "new_objects": [norm(x["object"]) for x in facts if x["side"] == "new"],
+                   "candidates": [{"kind": c["kind"], "status": c.get("status"), "type": c.get("type"),
+                                   "old": {k: facts[c["old"]][k] for k in ("subject", "relation", "object", "type")},
+                                   "new": ({k: facts[c["new"]][k] for k in ("subject", "relation", "object", "type")}
+                                           if c["new"] is not None else None),
+                                   "reason": c.get("reason")} for c in cands]}
+            records.append(rec)
+            d, v, i = p["key"]
+            f.write(json.dumps({"doc_key": d, "version": v, "paragraph_idx": i, "pred": rec["pred"],
+                                "n_old_facts": sum(x["side"] == "old" for x in facts),
+                                "n_new_facts": sum(x["side"] == "new" for x in facts),
+                                "candidates": rec["candidates"]}, ensure_ascii=False) + "\n")
+
+    gold = gold_units(annotations)
+    report = evaluate(gold, preds)
+    report["diagnostics"] = diagnostics_a(gold, records)
+    report["run"] = {
+        "setting": "A",
+        "llm_model": os.environ.get("LLM_MODEL_NAME"),
+        "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME") if use_embed else None,
+        "versions": args.versions, "docs": len(doc_keys), "paragraphs": len(paragraphs),
+        "changed_paragraphs": len(changed), "extraction_requests": len(jobs),
+        "verify_requests": len(verify_jobs), "extraction_parse_failures": n_extract_fail,
+        "verify_parse_failures": n_verify_fail, "request_failures": n_request_fail,
+        "params": {k: getattr(args, k) for k in ("align_threshold", "alias_threshold", "max_candidates", "no_embed")},
+    }
+    report["llm_usage"] = llm.usage.to_dict()
+    (out_dir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    print_report(report)
+    print(f"\nresults: {out_dir}")
+
+
 def main():
-    ap = argparse.ArgumentParser(description="KGC setting B: contradictions inside vk via a document KG")
+    ap = argparse.ArgumentParser(description="KGC: conflict detection between revisions with a fact KG")
+    ap.add_argument("--setting", choices=["A", "B"], default="A",
+                    help="A: v0 vs vk (same input as WikiSTAR); B: vk only")
     ap.add_argument("--data", type=Path, default=CDC_DIR / "dataset" / "data")
     ap.add_argument("--versions", nargs="+", default=["v1", "v2", "v3"])
-    ap.add_argument("--include-v0", action="store_true", help="also run on v0 to count false alarms")
+    ap.add_argument("--include-v0", action="store_true", help="B only: also run on v0 to count false alarms")
     ap.add_argument("--out", type=Path, default=CDC_DIR / "result" / "kgc")
     ap.add_argument("--env", type=Path, default=CDC_DIR / ".env")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--limit-docs", type=int, default=None)
-    ap.add_argument("--top-k", type=int, default=3, help="candidates kept per paragraph fact")
+    ap.add_argument("--align-threshold", type=float, default=0.6,
+                    help="A: subject+relation similarity to align an old fact with a new fact")
+    ap.add_argument("--max-candidates", type=int, default=12, help="A: claims sent to the LLM per paragraph")
+    ap.add_argument("--top-k", type=int, default=3, help="B: candidates kept per paragraph fact")
     ap.add_argument("--max-pairs", type=int, default=80, help="candidate pairs per document")
     ap.add_argument("--sim-threshold", type=float, default=0.5, help="subject+relation similarity for non-linked facts")
     ap.add_argument("--alias-threshold", type=float, default=0.9, help="embedding cosine to merge entity aliases")
@@ -121,6 +276,12 @@ def main():
         doc_keys = doc_keys[:args.limit_docs]
         annotations = [r for r in annotations if r["doc_key"] in doc_keys]
     titles = {r["doc_key"]: r["title"] for r in annotations}
+    model_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", os.environ.get("LLM_MODEL_NAME", "")) or "dry-run"
+    base_dir = args.out / ("dry-run" if args.dry_run else model_tag)
+    out_dir = base_dir / f"setting_{args.setting}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.setting == "A":
+        return run_a(args, annotations, doc_keys, titles, use_embed, base_dir, out_dir)
 
     # ---- 1. units per (doc, version) ----
     para_texts = defaultdict(dict)
@@ -139,9 +300,6 @@ def main():
     distinct = len({p for _, _, p in jobs})
     print(f"[prep] {len(doc_versions)} documents, {len(jobs)} extraction units ({distinct} distinct texts)")
 
-    model_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", os.environ.get("LLM_MODEL_NAME", "")) or "dry-run"
-    out_dir = args.out / ("dry-run" if args.dry_run else model_tag)
-    out_dir.mkdir(parents=True, exist_ok=True)
     if args.dry_run:
         with (out_dir / "extract_prompts.jsonl").open("w", encoding="utf-8") as f:
             for (d, v), u, p in jobs:
@@ -152,7 +310,7 @@ def main():
               f"(<= {args.max_pairs} pairs/doc, {args.verify_batch} pairs/request). Prompts: {out_dir / 'extract_prompts.jsonl'}")
         return
 
-    llm = ChatLLM(out_dir / "llm_cache.jsonl")
+    llm = ChatLLM(base_dir / "llm_cache.jsonl")
     embed_fn = CachedEmbedder(Embedder()) if use_embed else None
 
     # ---- 2. extraction ----
@@ -239,6 +397,7 @@ def main():
     v0_flagged = sum(1 for k, labs in preds.items() if k[1] == "v0" and labs != {"NONE"})
     report["diagnostics"] = diagnostics(gold, verified, doc_versions, v0_flagged)
     report["run"] = {
+        "setting": "B",
         "llm_model": os.environ.get("LLM_MODEL_NAME"),
         "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME") if use_embed else None,
         "versions": args.versions, "include_v0": args.include_v0, "docs": len(doc_keys),

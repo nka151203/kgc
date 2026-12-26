@@ -48,3 +48,29 @@ A (section "{sec_a}"): {ev_a}
 B (section "{sec_b}"): {ev_b}
    fact: {s_b} | {r_b} | {o_b}
 """
+
+# ---- setting A: compare the original paragraph (v0) with its revision (vk) ----
+
+COMPARE_PROMPT = """An editor revised one paragraph of the Wikipedia article "{title}" (section "{section}"). Below are factual claims extracted from the ORIGINAL paragraph that the revision may have affected, each with the closest claim found in the REVISED paragraph (if any). The full revised paragraph follows.
+
+For each claim decide what the revision did to it:
+- "same": the revised paragraph still states it (reworded, more or less specific, or approximately the same value);
+- "changed": the revised paragraph states an incompatible value for the same detail (a different date, person, place or number, or a different action, outcome or cause);
+- "removed": the revised paragraph no longer states this detail at all.
+If "changed", also give "type": TIME (dates/durations), PERSON (who), LOCATION (where), QUANTITY (numbers) or EVENT (what happened / outcome / cause).
+
+Return only JSON of the form:
+{{"results": [{{"id": 1, "status": "same", "type": null, "reason": "..."}}]}}
+with one entry per claim id.
+
+{claims}
+Revised paragraph:
+\"\"\"
+{new_text}
+\"\"\"
+"""
+
+CLAIM_TEMPLATE = """Claim {id} ({type}): {s} | {r} | {o}
+   original text: {ev_old}
+   closest revised claim: {match}
+"""

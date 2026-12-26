@@ -1,5 +1,5 @@
 """
-Setting-B diagnostics for KGC. The main score is the standard HKGC evaluation
+Diagnostics for KGC (setting A: diagnostics_a; setting B: diagnostics). The main score is the standard HKGC evaluation
 (common/evaluate.py); these extra numbers explain how the KG search behaves.
 They use the annotation as is: a "gold conflict paragraph" is a unit whose
 error_type is one of the contradiction labels (the kind of error that can
@@ -71,11 +71,49 @@ def diagnostics(gold: dict, pairs: list[dict], doc_versions: list[tuple], v0_fla
     return out
 
 
+def diagnostics_a(gold: dict, records: list[dict]) -> dict:
+    """Setting A. records: one per changed paragraph
+    {"key", "new_objects", "candidates": [{"kind", "status", "type"}], "pred"}.
+    Explains where gold conflicts are lost: extraction, alignment or verification."""
+    from .graph import norm
+    rec = {r["key"]: r for r in records}
+    out = {"changed_paragraphs": len(records),
+           "with_candidates": sum(1 for r in records if r["candidates"]),
+           "verify_requests": sum(1 for r in records if r["candidates"])}
+    groups = {"contradiction": CONTRADICTIONS, "info_loss": {"INFO_LOSS"}}
+    for name, labels in groups.items():
+        keys = [k for k, g in gold.items() if g["error_type"] in labels]
+        changed = [k for k in keys if k in rec]
+        n = len(keys)
+        stats = {"gold": n, "text_changed": len(changed)}
+        if name == "contradiction":
+            def span_extracted(k):
+                span = norm(gold[k].get("marked_span_new") or "")
+                return bool(span) and any(o and (span in o or o in span) for o in rec[k]["new_objects"])
+            stats["new_value_extracted"] = sum(span_extracted(k) for k in changed)
+            stats["change_candidate"] = sum(any(c["kind"] == "change" for c in rec[k]["candidates"]) for k in changed)
+            stats["any_candidate"] = sum(bool(rec[k]["candidates"]) for k in changed)
+            stats["verified_changed"] = sum(any(c.get("status") == "changed" for c in rec[k]["candidates"]) for k in changed)
+            stats["typed_correct"] = sum(gold[k]["error_type"] in rec[k]["pred"] for k in changed)
+        else:
+            stats["removal_candidate"] = sum(any(c["kind"] == "removal" for c in rec[k]["candidates"]) for k in changed)
+            stats["verified_removed"] = sum(any(c.get("status") == "removed" for c in rec[k]["candidates"]) for k in changed)
+            stats["predicted_info_loss"] = sum("INFO_LOSS" in rec[k]["pred"] for k in changed)
+        out[name] = stats
+    para = [k for k, g in gold.items() if g["error_type"] == "PARAPHRASE" and k in rec]
+    out["paraphrase"] = {"text_changed": len(para),
+                         "no_candidate": sum(not rec[k]["candidates"] for k in para),
+                         "predicted_paraphrase": sum(rec[k]["pred"] == ["PARAPHRASE"] for k in para)}
+    return out
+
+
 def print_report(report: dict) -> None:
     from common.evaluate import print_standard_report
     from common.llm import print_llm_usage
 
     run = report.get("run", {})
+    if run.get("setting") == "A":
+        return _print_report_a(report)
     print("\n=== KGC (setting B: contradictions inside vk, found through a document KG) ===")
     for k in ("llm_model", "embedding_model", "versions", "include_v0", "docs", "extraction_units", "facts",
               "candidate_pairs", "verified_contradictions", "extraction_parse_failures",
@@ -101,4 +139,31 @@ def print_report(report: dict) -> None:
         v = d["v0_false_alarms"]
         print(f"  v0 false alarms: docs flagged {v['docs_flagged']}/{v['docs']}, pairs={v['pairs']}, "
               f"paragraphs flagged={v['paragraphs_flagged']}")
+    print_llm_usage(report.get("llm_usage"))
+
+
+def _print_report_a(report: dict) -> None:
+    from common.evaluate import print_standard_report
+    from common.llm import print_llm_usage
+
+    run = report.get("run", {})
+    print("\n=== KGC (setting A: v0 vs vk, fact-level comparison through a KG) ===")
+    for k in ("llm_model", "embedding_model", "versions", "docs", "paragraphs", "changed_paragraphs",
+              "extraction_requests", "verify_requests", "extraction_parse_failures",
+              "verify_parse_failures", "request_failures"):
+        if k in run:
+            print(f"  {k}: {run[k]}")
+    print_standard_report(report)
+    d = report["diagnostics"]
+    c, l, p = d["contradiction"], d["info_loss"], d["paraphrase"]
+    print("\n--- Setting-A diagnostics (where gold labels are lost) ---")
+    print(f"  changed paragraphs: {d['changed_paragraphs']}, with candidates (sent to LLM): {d['with_candidates']}")
+    print(f"  contradiction paragraphs: gold={c['gold']} text_changed={c['text_changed']} "
+          f"new_value_extracted={c['new_value_extracted']} change_candidate={c['change_candidate']} "
+          f"any_candidate={c['any_candidate']} verified_changed={c['verified_changed']} typed_correct={c['typed_correct']}")
+    print(f"  INFO_LOSS paragraphs: gold={l['gold']} text_changed={l['text_changed']} "
+          f"removal_candidate={l['removal_candidate']} verified_removed={l['verified_removed']} "
+          f"predicted={l['predicted_info_loss']}")
+    print(f"  PARAPHRASE paragraphs: text_changed={p['text_changed']} no_candidate={p['no_candidate']} "
+          f"predicted_paraphrase={p['predicted_paraphrase']}")
     print_llm_usage(report.get("llm_usage"))

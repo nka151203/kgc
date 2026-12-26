@@ -10,7 +10,7 @@ CDC/
 ├── common/
 │   ├── llm.py                # client LLM/embedding dùng chung + đếm request/token
 │   └── evaluate.py           # chấm điểm chuẩn theo annotation HKGC (mọi phương pháp)
-├── kgc/                      # phương pháp KG (thiết lập B: mâu thuẫn nội tại của vk)
+├── kgc/                      # phương pháp KG (A: v0 vs vk; B: chỉ vk)
 ├── baseline/
 │   └── wikistar/
 │       ├── run.py            # baseline WikiSTAR
@@ -115,11 +115,50 @@ Bài toán training-free nên **toàn bộ 65 bài đều dùng để đánh gi�
 
 HKGC có 13 dòng gán nhãn conflict nhưng `text_old == text_new` (12 dòng thuộc v1–v3). Các dòng này **được giữ nguyên trong gold** như annotation; số lượng được báo trong `metrics.json` → `data_notes`.
 
-## KGC: phát hiện mâu thuẫn bên trong vk bằng KG (thiết lập B)
+## KGC: phát hiện xung đột bằng KG của fact
+
+`kgc/run.py` có hai thiết lập. **Thiết lập A** (mặc định) nhận cùng đầu vào với WikiSTAR (`v0` và `vk`), dự đoán được cả 8 nhãn HKGC, và là phép so sánh chính với WikiSTAR. **Thiết lập B** chỉ nhìn `vk`, là bài toán khó hơn, không so trực tiếp với WikiSTAR được.
+
+Kết quả ghi vào `CDC/result/kgc/<model>/setting_<A|B>/`. Cache LLM `CDC/result/kgc/<model>/llm_cache.jsonl` dùng chung cho cả hai thiết lập.
+
+### Thiết lập A: so `v0` với `vk` (mặc định)
+
+**Pipeline** (`kgc/run.py`, `kgc/compare.py`), cho mỗi cặp `(v0, vk)`:
+
+1. **Diff:** đoạn có văn bản giống hệt `v0` → `NONE`, không gọi LLM. Đây cũng là tiêu chí WikiSTAR dùng để bỏ qua section không đổi.
+2. **Trích fact:** mỗi đoạn có thay đổi tốn 2 request, cho bản cũ và bản mới, dùng cùng prompt trích fact với thiết lập B. Bản cũ lặp lại giữa v1, v2, v3 nên được lấy từ cache.
+3. **KG của đoạn:** fact của bản cũ và bản mới nằm chung một `DocKG` (gộp alias bằng embedding). Mỗi fact cũ được ghép 1–1 với fact mới cùng loại, theo độ giống của `subject | relation`, cộng điểm nếu chung node subject (`--align-threshold`, mặc định 0.6).
+4. **Ứng viên:**
+   - cặp đã ghép có giá trị khác nhau → ứng viên *change*, trừ khi cả hai giá trị đều có ở cả hai bản (chỉ đổi chỗ);
+   - fact cũ không ghép được và giá trị không còn trong bản mới → ứng viên *removal*;
+   - đoạn có thay đổi mà không có ứng viên nào → `PARAPHRASE`, không gọi LLM.
+5. **Xác minh:** mỗi đoạn có ứng viên tốn 1 request. LLM nhận các fact ứng viên kèm fact gần nhất ở bản mới và toàn văn đoạn mới, rồi trả về `same`, `changed` (kèm loại) hoặc `removed`. Nếu LLM trả `changed` mà không nêu loại thì gán `EVENT`.
+6. **Nhãn:** có `changed` → `{TYPE}_CONFLICT`; nếu không, có `removed` → `INFO_LOSS`; còn lại → `PARAPHRASE`.
+
+```bash
+python CDC/kgc/run.py --dry-run            # đếm đoạn thay đổi và số request, không gọi API
+python CDC/kgc/run.py --limit-docs 2       # chạy thử
+python CDC/kgc/run.py                      # 65 bài, v1 v2 v3
+python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/setting_A/metrics.json
+```
+
+Tuỳ chọn: `--align-threshold` (0.6), `--max-candidates` (số fact gửi LLM mỗi đoạn, 12), `--alias-threshold` (0.9), `--no-embed` (chỉ dùng độ giống từ vựng; khi đó nên hạ `--align-threshold`).
+
+Trên toàn bộ dữ liệu (v1–v3): 1632 đoạn, 541 đoạn có thay đổi, 925 request trích fact (sau khi bỏ trùng) và tối đa 541 request xác minh.
+
+**Đánh giá:** dùng bộ chấm chuẩn giống WikiSTAR. Có thêm phần chẩn đoán theo từng bước (`diagnostics_a`), cho biết nhãn gold bị mất ở đâu:
+- với đoạn contradiction: văn bản có đổi không, giá trị mới (`marked_span_new`) có được trích thành fact không, có ứng viên *change* không, LLM có xác nhận không, và có đúng loại không;
+- tương tự cho `INFO_LOSS` và `PARAPHRASE`.
+
+`marked_span_new` chỉ dùng trong phần chẩn đoán, không dùng khi dự đoán.
+
+Kết quả: `predictions.jsonl` (mỗi đoạn có thay đổi: nhãn, số fact, ứng viên và phán quyết), `metrics.json`.
+
+### Thiết lập B: mâu thuẫn bên trong `vk` (`--setting B`)
 
 **Bài toán:** chỉ có `vk`, không có `v0`. Tìm các đoạn của `vk` mâu thuẫn với chỗ khác trong chính tài liệu. HKGC chỉ sửa một đoạn, còn infobox, bảng và các section khác vẫn giữ sự kiện gốc. Khoảng 63% conflict có giá trị cũ vẫn còn ở chỗ khác trong `vk` (ước lượng theo chuỗi).
 
-**Pipeline** (`kgc/run.py`):
+**Pipeline** (`kgc/run.py --setting B`):
 
 1. `parse.py`: chia đoạn giống hệt HKGC (`para_idx` khớp annotation), cộng thêm bảng và infobox. `vk` được dựng từ khối của `v0` và `text_new`, đúng cách notebook HKGC tạo `vk`.
 2. `extract.py`: mỗi đơn vị (đoạn hoặc bảng) là 1 request LLM, trích fact `(subject, relation, object, type, time, evidence)`.
@@ -129,11 +168,10 @@ HKGC có 13 dòng gán nhãn conflict nhưng `text_old == text_new` (12 dòng th
 6. Bên đáng nghi được gắn nhãn. Nếu LLM trả `unknown` thì chọn bên có ít fact ủng hộ hơn trong KG; nếu hòa thì gắn cả hai đầu là đoạn văn.
 
 ```bash
-python CDC/kgc/run.py --dry-run            # đếm đơn vị và ước lượng số request, không gọi API
-python CDC/kgc/run.py --limit-docs 2       # chạy thử
-python CDC/kgc/run.py                      # 65 bài, v1 v2 v3
-python CDC/kgc/run.py --include-v0         # chạy thêm trên v0 để đo báo động giả
-python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/metrics.json
+python CDC/kgc/run.py --setting B --dry-run
+python CDC/kgc/run.py --setting B                   # 65 bài, v1 v2 v3
+python CDC/kgc/run.py --setting B --include-v0      # chạy thêm trên v0 để đo báo động giả
+python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/setting_B/metrics.json
 ```
 
 Tuỳ chọn: `--top-k` (ứng viên mỗi fact, mặc định 3), `--max-pairs` (cặp mỗi tài liệu, 80), `--sim-threshold` (0.5), `--alias-threshold` (0.9), `--verify-batch` (cặp mỗi request, 8), `--no-embed` (chỉ dùng độ giống từ vựng).
@@ -146,7 +184,7 @@ Thêm phần **chẩn đoán riêng của thiết lập B** (`kgc/evaluate.py`),
 - **Side accuracy**: trong các cặp đúng, tỉ lệ chọn đúng đoạn bị sửa làm bên đáng nghi.
 - **Document**: `vk` có mâu thuẫn hay không. Với `--include-v0`: số báo động giả trên bài gốc.
 
-Kết quả ghi vào `CDC/result/kgc/<model>/`: `facts.jsonl`, `pairs.jsonl` (cặp, phán quyết, bên đáng nghi), `predictions.jsonl`, `metrics.json`, `llm_cache.jsonl`.
+Kết quả ghi vào `CDC/result/kgc/<model>/setting_B/`: `facts.jsonl`, `pairs.jsonl` (cặp, phán quyết, bên đáng nghi), `predictions.jsonl`, `metrics.json`.
 
 ## Đo chi phí LLM (áp dụng cho mọi phương pháp)
 
