@@ -19,9 +19,9 @@ the WikiSTAR pipeline as if the article's history were just [v0, vk]:
 
 What is reused verbatim and what had to change
 ----------------------------------------------
-Verbatim (loaded straight from ../../WikiStar/wiki_pipeline by file path):
-  * prompt templates  : prompts/create_prompt.py
-  * response parser   : inference/parsers.py
+Verbatim (copied unmodified into wikistar_src/, see wikistar_src/README.md):
+  * prompt templates  : wikistar_src/create_prompt.py
+  * response parser   : wikistar_src/parsers.py
 Ported line-for-line (the originals import pandas/spaCy, which this env lacks):
   * section-change loop of fetch/revision_history.py
   * FlexibleRevisionLinker (thresholds 0.8 / 0.99, lookback 1000, (Top) rule,
@@ -36,7 +36,7 @@ Adapted, because the data/infra differ:
     Vietnamese). Same 10,000-character truncation, same cache key.
   * LLM: synchronous OpenAI-compatible /chat/completions calls (LLM_* env)
     instead of the OpenAI Batch API. Request body is identical.
-  * taxonomy: HKGC labels 1-6 (see wikistar_taxonomy/). Label 11 keeps the
+  * taxonomy: HKGC labels 1-6 (see taxonomy/). Label 11 keeps the
     meaning hard-coded in the WikiSTAR template ("no meaningful change"), which
     covers HKGC NONE and PARAPHRASE. The first-time taxonomy is empty: no HKGC
     label can be judged without a previous version.
@@ -53,10 +53,10 @@ WikiSTAR never sends to the LLM (unchanged) is predicted {NO_CHANGE}.
 
 Usage
 -----
-  python CDC/baseline/wikistar.py                 # full run on CDC/dataset/test
-  python CDC/baseline/wikistar.py --dry-run       # stop after building prompts
-  python CDC/baseline/wikistar.py --limit-docs 2  # quick check
-  python CDC/baseline/wikistar.py --eval-only CDC/result/wikistar/<model>/metrics.json
+  python CDC/baseline/wikistar/run.py                 # full run on CDC/dataset/test
+  python CDC/baseline/wikistar/run.py --dry-run       # stop after building prompts
+  python CDC/baseline/wikistar/run.py --limit-docs 2  # quick check
+  python CDC/baseline/wikistar/run.py --eval-only CDC/result/wikistar/<model>/metrics.json
 """
 from __future__ import annotations
 
@@ -64,7 +64,6 @@ import argparse
 import contextlib
 import csv
 import hashlib
-import importlib.util
 import io
 import json
 import math
@@ -80,27 +79,15 @@ from pathlib import Path
 import requests
 
 # --------------------------------------------------------------------------- #
-# Paths and verbatim WikiSTAR modules
+# Paths and verbatim WikiSTAR modules (vendored, unmodified, in wikistar_src/)
 # --------------------------------------------------------------------------- #
-CDC_DIR = Path(__file__).resolve().parents[1]
-REPO_DIR = CDC_DIR.parent
-WIKISTAR_PIPELINE = REPO_DIR / "WikiStar" / "wiki_pipeline"
-TAXONOMY_DIR = Path(__file__).resolve().parent / "wikistar_taxonomy"
+BASELINE_DIR = Path(__file__).resolve().parent
+CDC_DIR = BASELINE_DIR.parents[1]
+TAXONOMY_DIR = BASELINE_DIR / "taxonomy"
 
-
-def _load_module(name: str, path: Path):
-    """Load a single .py file without running its package __init__ (which pulls pandas)."""
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-_ws_prompts = _load_module("wikistar_create_prompt", WIKISTAR_PIPELINE / "prompts" / "create_prompt.py")
-_ws_parsers = _load_module("wikistar_parsers", WIKISTAR_PIPELINE / "inference" / "parsers.py")
-create_prompt = _ws_prompts.create_prompt
-create_prompt_for_first_time_section = _ws_prompts.create_prompt_for_first_time_section
-_ws_parse_prompt = _ws_parsers.parse_prompt
+sys.path.insert(0, str(BASELINE_DIR))
+from wikistar_src.create_prompt import create_prompt, create_prompt_for_first_time_section  # noqa: E402
+from wikistar_src.parsers import parse_prompt as _ws_parse_prompt  # noqa: E402
 
 CHANGED_CONTENT = "Changed Content"  # wiki_pipeline/constants.py
 NO_CHANGE_LABEL = 11                 # hard-coded in the WikiSTAR template and parser

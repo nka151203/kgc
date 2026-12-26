@@ -9,15 +9,17 @@ CDC/
 │   ├── data/                 # bản copy đầy đủ HKGC dataset_synth (65 bài)
 │   └── test/                 # split test: test_annotations.jsonl + revisions/ (11 bài)
 ├── baseline/
-│   ├── wikistar.py           # baseline WikiSTAR
-│   └── wikistar_taxonomy/    # taxonomy nhãn HKGC theo định dạng CSV của WikiSTAR
+│   └── wikistar/
+│       ├── run.py            # baseline WikiSTAR
+│       ├── taxonomy/         # taxonomy nhãn HKGC theo định dạng CSV của WikiSTAR
+│       └── wikistar_src/     # prompt + parser copy nguyên văn từ WikiSTAR (MIT)
 └── result/
     └── wikistar/<model>/     # kết quả từng lần chạy
 ```
 
 ## Cài đặt
 
-Chỉ cần `requests`. Script nạp trực tiếp prompt và parser từ thư mục `../WikiStar`, nên thư mục đó phải nằm cạnh `CDC/`.
+Chỉ cần `requests`. Prompt và parser của WikiSTAR đã được copy nguyên văn vào `baseline/wikistar/wikistar_src/` (kèm LICENSE và sha256 trong README của thư mục đó), nên CDC chạy độc lập, không cần repo WikiSTAR.
 
 ```bash
 pip install requests
@@ -37,19 +39,19 @@ EMBEDDING_API_KEY=sk-...
 
 ## Baseline WikiSTAR
 
-Chạy pipeline WikiSTAR (fetch → linking → prompt → LLM) trên từng cặp `(v0, vk)`, mặc định `vk ∈ {v1, v2, v3}`. Prompt, parser và logic giữ nguyên WikiSTAR; nhãn dùng của HKGC. Chi tiết những gì giữ nguyên và những gì phải đổi nằm ở docstring đầu file `baseline/wikistar.py`.
+Chạy pipeline WikiSTAR (fetch → linking → prompt → LLM) trên từng cặp `(v0, vk)`, mặc định `vk ∈ {v1, v2, v3}`. Prompt, parser và logic giữ nguyên WikiSTAR; nhãn dùng của HKGC. Chi tiết những gì giữ nguyên và những gì phải đổi nằm ở docstring đầu file `baseline/wikistar/run.py`.
 
-Chạy từ thư mục gốc repo (`kg-conflict/`):
+Chạy từ thư mục cha của `CDC/` (hoặc đổi đường dẫn cho phù hợp):
 
 ```bash
 # 1. Kiểm tra nhanh: chỉ dựng prompt, không gọi LLM (embedding không bắt buộc)
-python CDC/baseline/wikistar.py --dry-run
+python CDC/baseline/wikistar/run.py --dry-run
 
 # 2. Chạy thử trên 2 bài
-python CDC/baseline/wikistar.py --limit-docs 2
+python CDC/baseline/wikistar/run.py --limit-docs 2
 
 # 3. Chạy đầy đủ trên test set
-python CDC/baseline/wikistar.py
+python CDC/baseline/wikistar/run.py
 ```
 
 Các tuỳ chọn hay dùng:
@@ -83,7 +85,7 @@ Trong `CDC/result/wikistar/<model>/`:
 Báo cáo được in ra ở cuối mỗi lần chạy. Để in lại từ một lần chạy đã xong (không gọi API):
 
 ```bash
-python CDC/baseline/wikistar.py --eval-only CDC/result/wikistar/<model>/metrics.json
+python CDC/baseline/wikistar/run.py --eval-only CDC/result/wikistar/<model>/metrics.json
 ```
 
 Báo cáo gồm:
