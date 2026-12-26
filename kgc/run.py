@@ -1,0 +1,272 @@
+"""
+KGC, setting B: detect contradictions *inside* a synthetic revision vk, without
+access to v0, by retrieving related facts through a document knowledge graph.
+
+Pipeline per (doc, vk):
+  1. units    : eligible paragraphs (HKGC segmentation) + tables/infobox
+  2. extract  : one LLM call per unit -> atomic facts (subject, relation, object,
+                type, time, evidence) with provenance
+  3. KG       : canonical entity nodes (aliases merged by embedding similarity),
+                facts as typed edges
+  4. retrieve : for each paragraph fact, facts elsewhere in the document of the
+                same type that share a node (1-hop) or have a similar
+                subject+relation, and state a different value -> candidate pairs
+  5. verify   : the LLM judges batches of candidate pairs (contradiction? type?
+                which side is suspect?)
+  6. predict  : suspect paragraphs get the pair's label; unknown side -> the side
+                with less support in the KG; tie -> both paragraph ends
+
+Only candidate pairs reach the verifier, never the whole document. LLM requests
+and tokens are counted by common/llm.py (embedding requests are not).
+
+Usage
+  python CDC/kgc/run.py --dry-run           # units and request estimate, no API
+  python CDC/kgc/run.py --limit-docs 2      # quick check
+  python CDC/kgc/run.py                     # all 65 articles, v1 v2 v3
+  python CDC/kgc/run.py --include-v0        # also run on originals (false alarms)
+  python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/metrics.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+KGC_DIR = Path(__file__).resolve().parent
+CDC_DIR = KGC_DIR.parent
+sys.path.insert(0, str(CDC_DIR))
+
+from common.llm import ChatLLM, Embedder, embedding_configured, llm_configured, load_env  # noqa: E402
+from kgc.evaluate import CONSISTENT, evaluate, print_report  # noqa: E402
+from kgc.extract import build_extract_prompt, parse_facts  # noqa: E402
+from kgc.graph import DocKG  # noqa: E402
+from kgc.parse import extraction_units, parse_blocks  # noqa: E402
+from kgc.verify import build_verify_prompt, parse_verdicts  # noqa: E402
+
+CONTRADICTION_TYPES = {"TIME_CONFLICT", "PERSON_CONFLICT", "EVENT_CONFLICT", "QUANTITY_CONFLICT", "LOCATION_CONFLICT"}
+
+
+def load_jsonl(path: Path) -> list[dict]:
+    with path.open(encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+class CachedEmbedder:
+    """Embedder with an in-memory cache (unchanged text recurs across versions)."""
+
+    def __init__(self, embedder: Embedder):
+        self.embedder = embedder
+        self.cache: dict[str, list[float]] = {}
+
+    def __call__(self, texts: list[str]) -> list[list[float]]:
+        todo = [t for t in dict.fromkeys(texts) if t not in self.cache]
+        if todo:
+            for t, v in zip(todo, self.embedder.embed(todo)):
+                self.cache[t] = v
+        return [self.cache[t] for t in texts]
+
+
+def run_pool(fn, jobs: list, workers: int, label: str) -> list:
+    results = [None] * len(jobs)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(fn, job): k for k, job in enumerate(jobs)}
+        for n, fut in enumerate(as_completed(futures), 1):
+            k = futures[fut]
+            try:
+                results[k] = fut.result()
+            except Exception as e:  # keep going; counted by the caller
+                results[k] = e
+            if n % 50 == 0 or n == len(jobs):
+                print(f"[{label}] {n}/{len(jobs)}")
+    return results
+
+
+def main():
+    ap = argparse.ArgumentParser(description="KGC setting B: contradictions inside vk via a document KG")
+    ap.add_argument("--data", type=Path, default=CDC_DIR / "dataset" / "data")
+    ap.add_argument("--versions", nargs="+", default=["v1", "v2", "v3"])
+    ap.add_argument("--include-v0", action="store_true", help="also run on v0 to count false alarms")
+    ap.add_argument("--out", type=Path, default=CDC_DIR / "result" / "kgc")
+    ap.add_argument("--env", type=Path, default=CDC_DIR / ".env")
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--limit-docs", type=int, default=None)
+    ap.add_argument("--top-k", type=int, default=3, help="candidates kept per paragraph fact")
+    ap.add_argument("--max-pairs", type=int, default=80, help="candidate pairs per document")
+    ap.add_argument("--sim-threshold", type=float, default=0.5, help="subject+relation similarity for non-linked facts")
+    ap.add_argument("--alias-threshold", type=float, default=0.9, help="embedding cosine to merge entity aliases")
+    ap.add_argument("--verify-batch", type=int, default=8, help="candidate pairs per verification request")
+    ap.add_argument("--no-embed", action="store_true", help="lexical similarity only, no alias merging")
+    ap.add_argument("--keep-noop-labels", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--eval-only", type=Path, metavar="METRICS_JSON")
+    args = ap.parse_args()
+
+    if args.eval_only:
+        print_report(json.loads(args.eval_only.read_text(encoding="utf-8")))
+        return
+
+    load_env(args.env)
+    use_embed = embedding_configured() and not args.no_embed
+    if not args.dry_run and not llm_configured():
+        sys.exit("LLM_URL_BASE / LLM_MODEL_NAME missing in env.")
+    if not use_embed and not args.no_embed and not args.dry_run:
+        print("[warn] no embedding env: lexical similarity only, no alias merging")
+
+    annotations = [r for r in load_jsonl(args.data / "all_annotations.jsonl") if r["rev_new_id"] in args.versions]
+    doc_keys = sorted({r["doc_key"] for r in annotations})
+    if args.limit_docs:
+        doc_keys = doc_keys[:args.limit_docs]
+        annotations = [r for r in annotations if r["doc_key"] in doc_keys]
+    titles = {r["doc_key"]: r["title"] for r in annotations}
+
+    # ---- 1. units per (doc, version) ----
+    para_texts = defaultdict(dict)
+    for r in annotations:
+        para_texts[(r["doc_key"], r["rev_new_id"])][r["paragraph_idx"]] = r["text_new"]
+    doc_units: dict[tuple, list[dict]] = {}
+    for d in doc_keys:
+        v0_blocks = parse_blocks((args.data / "revisions" / d / "v0_original.md").read_text(encoding="utf-8"))
+        if args.include_v0:
+            doc_units[(d, "v0")] = extraction_units(v0_blocks)
+        for v in args.versions:
+            doc_units[(d, v)] = extraction_units(v0_blocks, para_texts[(d, v)])
+    doc_versions = list(doc_units)
+
+    jobs = [(dv, u, build_extract_prompt(titles[dv[0]], u)) for dv, us in doc_units.items() for u in us]
+    distinct = len({p for _, _, p in jobs})
+    print(f"[prep] {len(doc_versions)} documents, {len(jobs)} extraction units ({distinct} distinct texts)")
+
+    model_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", os.environ.get("LLM_MODEL_NAME", "")) or "dry-run"
+    out_dir = args.out / ("dry-run" if args.dry_run else model_tag)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.dry_run:
+        with (out_dir / "extract_prompts.jsonl").open("w", encoding="utf-8") as f:
+            for (d, v), u, p in jobs:
+                f.write(json.dumps({"doc_key": d, "version": v, "loc": u["loc"], "kind": u["kind"], "prompt": p},
+                                   ensure_ascii=False) + "\n")
+        max_verify = len(doc_versions) * -(-args.max_pairs // args.verify_batch)
+        print(f"[dry-run] extraction requests: {len(jobs)}; verification requests: at most {max_verify} "
+              f"(<= {args.max_pairs} pairs/doc, {args.verify_batch} pairs/request). Prompts: {out_dir / 'extract_prompts.jsonl'}")
+        return
+
+    llm = ChatLLM(out_dir / "llm_cache.jsonl")
+    embed_fn = CachedEmbedder(Embedder()) if use_embed else None
+
+    # ---- 2. extraction ----
+    raw = run_pool(lambda job: llm.complete(job[2]), jobs, args.workers, "extract")
+    facts_by_doc = defaultdict(list)
+    n_extract_fail = n_request_fail = 0
+    with (out_dir / "facts.jsonl").open("w", encoding="utf-8") as f:
+        for ((d, v), u, _), res in zip(jobs, raw):
+            if isinstance(res, Exception):
+                n_request_fail += 1
+                continue
+            facts = parse_facts(res[0], u)
+            if facts is None:
+                n_extract_fail += 1
+                continue
+            facts_by_doc[(d, v)].extend(facts)
+            f.write(json.dumps({"doc_key": d, "version": v, "loc": u["loc"], "facts": facts}, ensure_ascii=False) + "\n")
+
+    # ---- 3-4. KG + candidate retrieval ----
+    kgs, verify_jobs = {}, []
+    n_candidates = 0
+    for dv in doc_versions:
+        kg = DocKG(facts_by_doc[dv])
+        kg.canonicalize(embed_fn, args.alias_threshold)
+        kg.embed_keys(embed_fn)
+        pairs = kg.candidate_pairs(args.top_k, args.max_pairs, args.sim_threshold)
+        kgs[dv] = kg
+        n_candidates += len(pairs)
+        for s in range(0, len(pairs), args.verify_batch):
+            batch = pairs[s:s + args.verify_batch]
+            verify_jobs.append((dv, batch, build_verify_prompt(titles[dv[0]], kg.facts, batch)))
+    print(f"[kg] {sum(len(k.facts) for k in kgs.values())} facts, {n_candidates} candidate pairs, "
+          f"{len(verify_jobs)} verification requests")
+
+    # ---- 5. verification ----
+    raw = run_pool(lambda job: llm.complete(job[2]), verify_jobs, args.workers, "verify")
+    verified, n_verify_fail = [], 0
+    with (out_dir / "pairs.jsonl").open("w", encoding="utf-8") as f:
+        for (dv, batch, _), res in zip(verify_jobs, raw):
+            if isinstance(res, Exception):
+                n_request_fail += 1
+                continue
+            verdicts = parse_verdicts(res[0], len(batch))
+            if verdicts is None:
+                n_verify_fail += 1
+                continue
+            kg = kgs[dv]
+            for (i, j, score, via), vd in zip(batch, verdicts):
+                a, b = kg.facts[i], kg.facts[j]
+                rec = {"doc": dv[0], "ver": dv[1], "a": a, "b": b, "score": round(score, 4), "via": via, **vd}
+                if vd["contradiction"]:
+                    # ---- 6. suspect side ----
+                    if vd["suspect"] == "A":
+                        sus = [a]
+                    elif vd["suspect"] == "B":
+                        sus = [b]
+                    else:
+                        sa, sb = kg.support(a), kg.support(b)
+                        sus = [a] if sa < sb else [b] if sb < sa else [a, b]
+                    rec["suspects"] = [x["para_idx"] for x in sus if x["para_idx"] is not None]
+                    rec["ends"] = [a["para_idx"], b["para_idx"]]
+                    verified.append({"doc": dv[0], "ver": dv[1], "type": vd["type"],
+                                     "ends": rec["ends"], "suspects": rec["suspects"]})
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    # ---- predictions per paragraph + gold ----
+    units = {}
+    for (d, v), us in doc_units.items():
+        for u in us:
+            if u["para_idx"] is not None:
+                units[(d, v, u["para_idx"])] = {"gold": set(), "pred": set()}
+    noop, info_loss = [], 0
+    for r in annotations:
+        key = (r["doc_key"], r["rev_new_id"], r["paragraph_idx"])
+        if key not in units:
+            continue
+        if r["error_type"] == "INFO_LOSS":
+            info_loss += 1
+        elif r["error_type"] in CONTRADICTION_TYPES:
+            if r["text_old"] == r["text_new"] and not args.keep_noop_labels:
+                noop.append(f"{r['doc_key']}/{r['rev_new_id']}/p{r['paragraph_idx']}/{r['error_type']}")
+            else:
+                units[key]["gold"].add(r["error_type"])
+    for p in verified:
+        for s in p["suspects"]:
+            units[(p["doc"], p["ver"], s)]["pred"].add(f"{p['type']}_CONFLICT")
+    for u in units.values():
+        u["gold"] = u["gold"] or {CONSISTENT}
+        u["pred"] = u["pred"] or {CONSISTENT}
+    with (out_dir / "predictions.jsonl").open("w", encoding="utf-8") as f:
+        for (d, v, p), u in sorted(units.items()):
+            f.write(json.dumps({"doc_key": d, "version": v, "para_idx": p, "gold": sorted(u["gold"]),
+                                "pred": sorted(u["pred"])}, ensure_ascii=False) + "\n")
+
+    report = evaluate(units, verified, doc_versions)
+    report["run"] = {
+        "llm_model": os.environ.get("LLM_MODEL_NAME"),
+        "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME") if use_embed else None,
+        "versions": args.versions, "include_v0": args.include_v0, "docs": len(doc_keys),
+        "extraction_units": len(jobs), "facts": sum(len(k.facts) for k in kgs.values()),
+        "candidate_pairs": n_candidates, "verified_contradictions": len(verified),
+        "extraction_parse_failures": n_extract_fail, "verify_parse_failures": n_verify_fail,
+        "request_failures": n_request_fail, "gold_info_loss_excluded": info_loss,
+        "noop_conflict_labels_dropped": noop,
+        "params": {k: getattr(args, k) for k in ("top_k", "max_pairs", "sim_threshold", "alias_threshold",
+                                                 "verify_batch", "no_embed")},
+    }
+    report["llm_usage"] = llm.usage.to_dict()
+    (out_dir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    print_report(report)
+    print(f"\nresults: {out_dir}")
+
+
+if __name__ == "__main__":
+    main()

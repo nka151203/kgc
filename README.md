@@ -9,6 +9,7 @@ CDC/
 │   └── data/                 # bản copy đầy đủ HKGC dataset_synth (65 bài, dùng toàn bộ để eval)
 ├── common/
 │   └── llm.py                # client LLM/embedding dùng chung + đếm request/token
+├── kgc/                      # phương pháp KG (thiết lập B: mâu thuẫn nội tại của vk)
 ├── baseline/
 │   └── wikistar/
 │       ├── run.py            # baseline WikiSTAR
@@ -107,6 +108,40 @@ HKGC gán nhãn theo đoạn văn, còn WikiSTAR gán nhãn theo section. Vì v�
 Bài toán training-free nên **toàn bộ 65 bài đều dùng để đánh giá**; trường `split` trong annotation bị bỏ qua.
 
 HKGC có 13 dòng gán nhãn conflict nhưng `text_old == text_new` (thay đổi không được áp vào file; 12 dòng thuộc v1–v3). Không phương pháp nào phát hiện được, nên mặc định các nhãn này được tính là `NONE`. Danh sách nằm trong `metrics.json` → `run.noop_conflict_labels_dropped`. Thêm `--keep-noop-labels` để giữ nguyên nhãn gốc.
+
+## KGC: phát hiện mâu thuẫn bên trong vk bằng KG (thiết lập B)
+
+**Bài toán:** chỉ có `vk`, không có `v0`. Tìm các đoạn của `vk` mâu thuẫn với chỗ khác trong chính tài liệu. HKGC chỉ sửa một đoạn, còn infobox, bảng và các section khác vẫn giữ sự kiện gốc. Khoảng 63% conflict có giá trị cũ vẫn còn ở chỗ khác trong `vk` (ước lượng theo chuỗi).
+
+**Pipeline** (`kgc/run.py`):
+
+1. `parse.py`: chia đoạn giống hệt HKGC (`para_idx` khớp annotation), cộng thêm bảng và infobox. `vk` được dựng từ khối của `v0` và `text_new`, đúng cách notebook HKGC tạo `vk`.
+2. `extract.py`: mỗi đơn vị (đoạn hoặc bảng) là 1 request LLM, trích fact `(subject, relation, object, type, time, evidence)`.
+3. `graph.py`: KG với node là thực thể đã chuẩn hóa (gộp alias bằng embedding) và cạnh là fact kèm nguồn gốc.
+4. Truy hồi: với mỗi fact trong đoạn, tìm fact ở chỗ khác cùng loại, chung node (1-hop) hoặc có subject+relation gần giống, nhưng khác giá trị. Kết quả là các cặp ứng viên.
+5. `verify.py`: LLM xác minh theo lô các cặp: có mâu thuẫn không, loại gì, bên nào đáng nghi. Chỉ các cặp ứng viên được gửi cho LLM, không gửi cả tài liệu.
+6. Bên đáng nghi được gắn nhãn. Nếu LLM trả `unknown` thì chọn bên có ít fact ủng hộ hơn trong KG; nếu hòa thì gắn cả hai đầu là đoạn văn.
+
+```bash
+python CDC/kgc/run.py --dry-run            # đếm đơn vị và ước lượng số request, không gọi API
+python CDC/kgc/run.py --limit-docs 2       # chạy thử
+python CDC/kgc/run.py                      # 65 bài, v1 v2 v3
+python CDC/kgc/run.py --include-v0         # chạy thêm trên v0 để đo báo động giả
+python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/metrics.json
+```
+
+Tuỳ chọn: `--top-k` (ứng viên mỗi fact, mặc định 3), `--max-pairs` (cặp mỗi tài liệu, 80), `--sim-threshold` (0.5), `--alias-threshold` (0.9), `--verify-batch` (cặp mỗi request, 8), `--no-embed` (chỉ dùng độ giống từ vựng).
+
+**Đánh giá** (`kgc/evaluate.py`):
+
+- Gold là các đoạn mang nhãn `TIME/PERSON/EVENT/QUANTITY/LOCATION_CONFLICT`. `INFO_LOSS` bị loại vì chỉ nhìn `vk` thì không thấy nội dung đã bị xóa. Nhãn có văn bản không đổi cũng bị loại, như ở baseline.
+- **Paragraph strict**: đoạn bị gắn là đáng nghi so với gold (P/R/F1 từng nhãn, macro trên các nhãn có mẫu, micro, binary).
+- **Pair lenient**: cặp được xác minh là đúng nếu chạm một đoạn gold (có thêm biến thể yêu cầu đúng loại). Lý do: chỉ có `vk` thì không phải lúc nào cũng biết bên nào là bên bị sửa.
+- **Side accuracy**: trong các cặp đúng, tỉ lệ chọn đúng bên bị sửa.
+- **Document**: `vk` có mâu thuẫn hay không. Với `--include-v0`: số báo động giả trên bài gốc.
+- **LLM usage**: như mọi phương pháp khác.
+
+Kết quả ghi vào `CDC/result/kgc/<model>/`: `facts.jsonl`, `pairs.jsonl` (cặp, phán quyết, bên đáng nghi), `predictions.jsonl`, `metrics.json`, `llm_cache.jsonl`.
 
 ## Đo chi phí LLM (áp dụng cho mọi phương pháp)
 
