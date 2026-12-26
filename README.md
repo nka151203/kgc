@@ -1,0 +1,102 @@
+Dự án CDC - Conflict Detection and Classification trong 2 bản revison của Wikipedia
+
+## Cấu trúc
+
+```
+CDC/
+├── .env                      # cấu hình LLM + embedding (không commit)
+├── dataset/
+│   ├── data/                 # bản copy đầy đủ HKGC dataset_synth (65 bài)
+│   └── test/                 # split test: test_annotations.jsonl + revisions/ (11 bài)
+├── baseline/
+│   ├── wikistar.py           # baseline WikiSTAR
+│   └── wikistar_taxonomy/    # taxonomy nhãn HKGC theo định dạng CSV của WikiSTAR
+└── result/
+    └── wikistar/<model>/     # kết quả từng lần chạy
+```
+
+## Cài đặt
+
+Chỉ cần `requests`. Script nạp trực tiếp prompt và parser từ thư mục `../WikiStar`, nên thư mục đó phải nằm cạnh `CDC/`.
+
+```bash
+pip install requests
+```
+
+Điền `CDC/.env`. Endpoint phải tương thích OpenAI. `*_URL_BASE` là phần URL đứng trước `/chat/completions` hoặc `/embeddings`, thường kết thúc bằng `/v1`. Script tự nối thêm đuôi này:
+
+```
+LLM_URL_BASE=https://api.openai.com/v1
+LLM_MODEL_NAME=gpt-5-mini
+LLM_API_KEY=sk-...
+
+EMBEDDING_URL_BASE=https://api.openai.com/v1
+EMBEDDING_MODEL_NAME=text-embedding-3-small
+EMBEDDING_API_KEY=sk-...
+```
+
+## Baseline WikiSTAR
+
+Chạy pipeline WikiSTAR (fetch → linking → prompt → LLM) trên từng cặp `(v0, vk)`, mặc định `vk ∈ {v1, v2, v3}`. Prompt, parser và logic giữ nguyên WikiSTAR; nhãn dùng của HKGC. Chi tiết những gì giữ nguyên và những gì phải đổi nằm ở docstring đầu file `baseline/wikistar.py`.
+
+Chạy từ thư mục gốc repo (`kg-conflict/`):
+
+```bash
+# 1. Kiểm tra nhanh: chỉ dựng prompt, không gọi LLM (embedding không bắt buộc)
+python CDC/baseline/wikistar.py --dry-run
+
+# 2. Chạy thử trên 2 bài
+python CDC/baseline/wikistar.py --limit-docs 2
+
+# 3. Chạy đầy đủ trên test set
+python CDC/baseline/wikistar.py
+```
+
+Các tuỳ chọn hay dùng:
+
+| Cờ | Mặc định | Ý nghĩa |
+|---|---|---|
+| `--data` | `CDC/dataset/test` | thư mục dữ liệu (`*_annotations.jsonl` + `revisions/`) |
+| `--versions` | `v1 v2 v3` | các version so với `v0` |
+| `--out` | `CDC/result/wikistar` | thư mục kết quả; mỗi model một thư mục con |
+| `--workers` | `4` | số request LLM song song |
+| `--limit-docs N` | — | chỉ chạy N bài đầu |
+| `--dry-run` | tắt | dựng prompt, ghi `prompts.jsonl`, không gọi LLM |
+| `--lenient-parse` | tắt | parse lại theo khối `{...}` cuối nếu parser WikiSTAR thất bại (**lệch khỏi WikiSTAR**, chỉ dùng để so sánh) |
+| `--title-threshold` / `--content-threshold` / `--lookback` | `0.8` / `0.99` / `1000` | ngưỡng linking của WikiSTAR |
+
+Response của LLM được cache trong `llm_cache.jsonl`. Chạy lại cùng model sẽ không gọi lại LLM (embedding thì vẫn gọi).
+
+### Kết quả
+
+Trong `CDC/result/wikistar/<model>/`:
+
+| File | Nội dung |
+|---|---|
+| `predictions.jsonl` | mỗi section có thay đổi một dòng: kiểu match của linking, section được ghép làm bản trước, response gốc, nhãn đã parse, `Pred_Names` |
+| `metrics.json` | toàn bộ chỉ số đánh giá + thông tin lần chạy |
+| `llm_cache.jsonl` | cache response |
+| `prompts.jsonl` | chỉ có khi `--dry-run` |
+
+### In kết quả đánh giá
+
+Báo cáo được in ra ở cuối mỗi lần chạy. Để in lại từ một lần chạy đã xong (không gọi API):
+
+```bash
+python CDC/baseline/wikistar.py --eval-only CDC/result/wikistar/<model>/metrics.json
+```
+
+Báo cáo gồm:
+
+- **Section level (error_type)**: P/R/F1 từng nhãn (`TIME_CONFLICT`, `PERSON_CONFLICT`, `EVENT_CONFLICT`, `QUANTITY_CONFLICT`, `LOCATION_CONFLICT`, `INFO_LOSS`, `NO_CHANGE`), exact match, macro-F1 (tất cả nhãn / chỉ nhãn conflict), micro-F1 nhãn conflict, và binary F1 (có conflict hay không).
+- **Section level (semantic_transition)**: gộp nhãn thành `CONTRADICTION` / `DELETE` / `NO_CHANGE`.
+- **Document level**: gộp theo `(doc, version)`.
+- **Section level by version**: tách theo v1, v2, v3.
+
+### Cách chấm
+
+HKGC gán nhãn theo đoạn văn, còn WikiSTAR gán nhãn theo section. Vì vậy nhãn gold được gộp lên mức `(doc, version, section)`: tập các nhãn conflict trong section, hoặc `NO_CHANGE` nếu không có (`NONE` và `PARAPHRASE` đều tính là `NO_CHANGE`, khớp với nhãn 11 của template WikiSTAR). Section không thay đổi thì WikiSTAR không gửi cho LLM và được tính là dự đoán `NO_CHANGE`. Response không parse được cũng tính là `NO_CHANGE`; số lần parse lỗi được ghi trong `metrics.json` (`run.parse_failures`).
+
+### Lưu ý về dữ liệu
+
+`vi_417075` / v3, section "Ý nghĩa": annotation ghi `TIME_CONFLICT` nhưng `text_old == text_new` (thay đổi không được áp vào file), nên không phương pháp nào phát hiện được. Trần recall của `TIME_CONFLICT` trên v1–v3 vì vậy là 3/4.

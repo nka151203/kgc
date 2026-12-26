@@ -1,0 +1,7 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+# run outputs (LLM cache, predictions); keep the folder
+result/*
+!result/.gitkeep
