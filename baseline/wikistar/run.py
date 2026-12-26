@@ -53,7 +53,7 @@ WikiSTAR never sends to the LLM (unchanged) is predicted {NO_CHANGE}.
 
 Usage
 -----
-  python CDC/baseline/wikistar/run.py                 # full run on CDC/dataset/test
+  python CDC/baseline/wikistar/run.py                 # full run on all 65 articles (CDC/dataset/data)
   python CDC/baseline/wikistar/run.py --dry-run       # stop after building prompts
   python CDC/baseline/wikistar/run.py --limit-docs 2  # quick check
   python CDC/baseline/wikistar/run.py --eval-only CDC/result/wikistar/<model>/metrics.json
@@ -383,7 +383,7 @@ def load_jsonl(path: Path) -> list[dict]:
 
 
 def find_annotations(data_dir: Path) -> Path:
-    for name in ("test_annotations.jsonl", "all_annotations.jsonl"):
+    for name in ("all_annotations.jsonl", "test_annotations.jsonl"):
         if (data_dir / name).exists():
             return data_dir / name
     raise FileNotFoundError(f"no annotation jsonl in {data_dir}")
@@ -470,6 +470,9 @@ def print_report(report: dict) -> None:
           f"docs={run.get('docs')}  sections_sent={run.get('sections_sent')}")
     print(f"match_types={run.get('match_types')}  parse_failures={run.get('parse_failures')}  "
           f"request_failures={run.get('request_failures')}  lenient_parse={run.get('lenient_parse')}")
+    dropped = run.get("noop_conflict_labels_dropped")
+    if dropped:
+        print(f"gold labels dropped as unapplied edits (text_old == text_new): {len(dropped)}")
 
     def block(title: str, s: dict) -> None:
         print(f"\n--- {title} ---")
@@ -500,7 +503,7 @@ def print_report(report: dict) -> None:
 # --------------------------------------------------------------------------- #
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--data", type=Path, default=CDC_DIR / "dataset" / "test")
+    ap.add_argument("--data", type=Path, default=CDC_DIR / "dataset" / "data")
     ap.add_argument("--versions", nargs="+", default=["v1", "v2", "v3"])
     ap.add_argument("--out", type=Path, default=CDC_DIR / "result" / "wikistar")
     ap.add_argument("--env", type=Path, default=CDC_DIR / ".env")
@@ -512,6 +515,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="build prompts only, no LLM calls")
     ap.add_argument("--lenient-parse", action="store_true",
                     help="deviation from WikiSTAR: retry parsing on the last {...} block")
+    ap.add_argument("--keep-noop-labels", action="store_true",
+                    help="keep gold conflict labels whose text is unchanged (by default they count as NONE)")
     ap.add_argument("--eval-only", type=Path, metavar="METRICS_JSON",
                     help="print the report of a finished run (its metrics.json) and exit")
     args = ap.parse_args()
@@ -633,10 +638,16 @@ def main():
 
     # ---- gold per section and metrics ----
     units = defaultdict(lambda: {"gold": set(), "pred": {NO_CHANGE}})
+    noop_labels: list[str] = []
     for a in annotations:
         sec = gold_section_of(a["text_old"], v0_sections_by_doc[a["doc_key"]], a["section"])
         unit = units[(a["doc_key"], a["rev_new_id"], sec)]
         if a["error_type"] not in NON_CONFLICT_TYPES:
+            # Label noise in HKGC: a conflict label whose edit was never applied
+            # (text_old == text_new) cannot be detected by any method.
+            if a["text_old"] == a["text_new"] and not args.keep_noop_labels:
+                noop_labels.append(f"{a['doc_key']}/{a['rev_new_id']}/{sec}/{a['error_type']}")
+                continue
             unit["gold"].add(a["error_type"])
     for key, names in pred_by_unit.items():
         units[key]["pred"] = names
@@ -650,6 +661,7 @@ def main():
         "versions": args.versions, "docs": len(doc_keys), "sections_sent": len(all_rows),
         "match_types": dict(match_stats), "parse_failures": n_parse_fail, "request_failures": n_request_fail,
         "lenient_parse": args.lenient_parse, "title_threshold": args.title_threshold,
+        "noop_conflict_labels_dropped": noop_labels,
         "content_threshold": args.content_threshold, "lookback": args.lookback,
     }
     report["llm_usage"] = llm.usage.to_dict()

@@ -6,8 +6,7 @@ Dự án CDC - Conflict Detection and Classification trong 2 bản revison của
 CDC/
 ├── .env                      # cấu hình LLM + embedding (không commit)
 ├── dataset/
-│   ├── data/                 # bản copy đầy đủ HKGC dataset_synth (65 bài)
-│   └── test/                 # split test: test_annotations.jsonl + revisions/ (11 bài)
+│   └── data/                 # bản copy đầy đủ HKGC dataset_synth (65 bài, dùng toàn bộ để eval)
 ├── common/
 │   └── llm.py                # client LLM/embedding dùng chung + đếm request/token
 ├── baseline/
@@ -52,7 +51,7 @@ python CDC/baseline/wikistar/run.py --dry-run
 # 2. Chạy thử trên 2 bài
 python CDC/baseline/wikistar/run.py --limit-docs 2
 
-# 3. Chạy đầy đủ trên test set
+# 3. Chạy đầy đủ trên cả 65 bài
 python CDC/baseline/wikistar/run.py
 ```
 
@@ -60,12 +59,13 @@ Các tuỳ chọn hay dùng:
 
 | Cờ | Mặc định | Ý nghĩa |
 |---|---|---|
-| `--data` | `CDC/dataset/test` | thư mục dữ liệu (`*_annotations.jsonl` + `revisions/`) |
+| `--data` | `CDC/dataset/data` | thư mục dữ liệu (`*_annotations.jsonl` + `revisions/`) |
 | `--versions` | `v1 v2 v3` | các version so với `v0` |
 | `--out` | `CDC/result/wikistar` | thư mục kết quả; mỗi model một thư mục con |
 | `--workers` | `4` | số request LLM song song |
 | `--limit-docs N` | — | chỉ chạy N bài đầu |
 | `--dry-run` | tắt | dựng prompt, ghi `prompts.jsonl`, không gọi LLM |
+| `--keep-noop-labels` | tắt | giữ các nhãn conflict mà văn bản không đổi (mặc định tính là `NONE`, xem *Lưu ý về dữ liệu*) |
 | `--lenient-parse` | tắt | parse lại theo khối `{...}` cuối nếu parser WikiSTAR thất bại (**lệch khỏi WikiSTAR**, chỉ dùng để so sánh) |
 | `--title-threshold` / `--content-threshold` / `--lookback` | `0.8` / `0.99` / `1000` | ngưỡng linking của WikiSTAR |
 
@@ -104,7 +104,9 @@ HKGC gán nhãn theo đoạn văn, còn WikiSTAR gán nhãn theo section. Vì v�
 
 ### Lưu ý về dữ liệu
 
-`vi_417075` / v3, section "Ý nghĩa": annotation ghi `TIME_CONFLICT` nhưng `text_old == text_new` (thay đổi không được áp vào file), nên không phương pháp nào phát hiện được. Trần recall của `TIME_CONFLICT` trên v1–v3 vì vậy là 3/4.
+Bài toán training-free nên **toàn bộ 65 bài đều dùng để đánh giá**; trường `split` trong annotation bị bỏ qua.
+
+HKGC có 13 dòng gán nhãn conflict nhưng `text_old == text_new` (thay đổi không được áp vào file; 12 dòng thuộc v1–v3). Không phương pháp nào phát hiện được, nên mặc định các nhãn này được tính là `NONE`. Danh sách nằm trong `metrics.json` → `run.noop_conflict_labels_dropped`. Thêm `--keep-noop-labels` để giữ nguyên nhãn gốc.
 
 ## Đo chi phí LLM (áp dụng cho mọi phương pháp)
 
