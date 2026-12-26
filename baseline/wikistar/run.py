@@ -63,20 +63,15 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
-import hashlib
 import io
 import json
 import math
 import os
 import re
 import sys
-import threading
-import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-
-import requests
 
 # --------------------------------------------------------------------------- #
 # Paths and verbatim WikiSTAR modules (vendored, unmodified, in wikistar_src/)
@@ -86,6 +81,9 @@ CDC_DIR = BASELINE_DIR.parents[1]
 TAXONOMY_DIR = BASELINE_DIR / "taxonomy"
 
 sys.path.insert(0, str(BASELINE_DIR))
+sys.path.insert(0, str(CDC_DIR))
+from common.llm import (ChatLLM, Embedder, embedding_configured, llm_configured,  # noqa: E402
+                        load_env, print_llm_usage)
 from wikistar_src.create_prompt import create_prompt, create_prompt_for_first_time_section  # noqa: E402
 from wikistar_src.parsers import parse_prompt as _ws_parse_prompt  # noqa: E402
 
@@ -98,101 +96,6 @@ TRANSITION = {  # HKGC error_type -> semantic_transition
     "EVENT_CONFLICT": "CONTRADICTION", "QUANTITY_CONFLICT": "CONTRADICTION",
     "LOCATION_CONFLICT": "CONTRADICTION", "INFO_LOSS": "DELETE", NO_CHANGE: NO_CHANGE,
 }
-
-
-# --------------------------------------------------------------------------- #
-# Environment
-# --------------------------------------------------------------------------- #
-def load_env(path: Path) -> None:
-    """Minimal .env reader: KEY=VALUE lines; lines without '=' are ignored."""
-    if not path.exists():
-        return
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        value = value.strip().strip('"').strip("'")
-        if value:
-            os.environ.setdefault(key.strip(), value)
-
-
-def _endpoint(base: str, suffix: str) -> str:
-    base = base.rstrip("/")
-    return base if base.endswith(suffix) else f"{base}{suffix}"
-
-
-def _post_with_retry(url: str, api_key: str, body: dict, timeout: int, retries: int = 6) -> dict:
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    last_err: Exception | None = None
-    for attempt in range(retries):
-        try:
-            resp = requests.post(url, headers=headers, json=body, timeout=timeout)
-            if resp.status_code in (408, 409, 429, 500, 502, 503, 504):
-                last_err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
-            elif not resp.ok:
-                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:500]}")
-            else:
-                return resp.json()
-        except (requests.Timeout, requests.ConnectionError) as e:
-            last_err = e
-        time.sleep(min(60, 2 ** attempt))
-    raise RuntimeError(f"request to {url} failed after {retries} attempts: {last_err}")
-
-
-class Embedder:
-    """OpenAI-compatible /embeddings client (EMBEDDING_URL_BASE / _MODEL_NAME / _API_KEY)."""
-
-    def __init__(self, batch_size: int = 32):
-        self.url = _endpoint(os.environ["EMBEDDING_URL_BASE"], "/embeddings")
-        self.model = os.environ["EMBEDDING_MODEL_NAME"]
-        self.api_key = os.environ.get("EMBEDDING_API_KEY", "")
-        self.batch_size = batch_size
-
-    def embed(self, texts: list[str]) -> list[list[float]]:
-        out: list[list[float]] = []
-        for i in range(0, len(texts), self.batch_size):
-            chunk = texts[i:i + self.batch_size]
-            data = _post_with_retry(self.url, self.api_key, {"model": self.model, "input": chunk}, timeout=120)
-            items = sorted(data["data"], key=lambda d: d.get("index", 0))
-            out.extend(item["embedding"] for item in items)
-        return out
-
-
-class ChatLLM:
-    """OpenAI-compatible /chat/completions client with the WikiSTAR request body."""
-
-    def __init__(self, cache_path: Path):
-        self.url = _endpoint(os.environ["LLM_URL_BASE"], "/chat/completions")
-        self.model = os.environ["LLM_MODEL_NAME"]
-        self.api_key = os.environ.get("LLM_API_KEY", "")
-        self.cache_path = cache_path
-        self.cache: dict[str, str] = {}
-        self._lock = threading.Lock()
-        if cache_path.exists():
-            for line in cache_path.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    obj = json.loads(line)
-                    self.cache[obj["key"]] = obj["response"]
-
-    def _key(self, prompt: str) -> str:
-        return hashlib.sha256(f"{self.model}\n{prompt}".encode("utf-8")).hexdigest()
-
-    def complete(self, prompt: str) -> str:
-        key = self._key(prompt)
-        if key in self.cache:
-            return self.cache[key]
-        # Same body as WikiSTAR's batch entries: one user message, no temperature.
-        body = {"model": self.model, "messages": [{"role": "user", "content": prompt}]}
-        data = _post_with_retry(self.url, self.api_key, body, timeout=600)
-        text = data["choices"][0]["message"].get("content") or ""
-        with self._lock:
-            self.cache[key] = text
-            with self.cache_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps({"key": key, "model": self.model, "response": text}, ensure_ascii=False) + "\n")
-        return text
 
 
 # --------------------------------------------------------------------------- #
@@ -589,6 +492,8 @@ def print_report(report: dict) -> None:
         print(f"  {v}: units={s['n_units']}  exact_match={s['exact_match']:.4f}  "
               f"macro_f1(conflict)={s['macro_f1_conflict_labels']:.4f}  micro_f1(conflict)={s['micro_conflict_labels']['f1']:.4f}")
 
+    print_llm_usage(report.get("llm_usage"))
+
 
 # --------------------------------------------------------------------------- #
 # Main
@@ -616,8 +521,8 @@ def main():
         return
 
     load_env(args.env)
-    have_embed = all(os.environ.get(k) for k in ("EMBEDDING_URL_BASE", "EMBEDDING_MODEL_NAME"))
-    have_llm = all(os.environ.get(k) for k in ("LLM_URL_BASE", "LLM_MODEL_NAME"))
+    have_embed = embedding_configured()
+    have_llm = llm_configured()
     if not have_embed:
         if not args.dry_run:
             sys.exit("EMBEDDING_URL_BASE / EMBEDDING_MODEL_NAME missing in env (needed for linking).")
@@ -677,17 +582,19 @@ def main():
                 f.write(json.dumps({k: r[k] for k in ("doc_key", "version", "Section", "Flexible_Match_Type",
                                                      "Flexible_Previous_Section", "Prompt_Type", "Prompt")},
                                    ensure_ascii=False) + "\n")
-        print(f"[dry-run] prompts written to {out_dir / 'prompts.jsonl'}")
+        print(f"[dry-run] prompts written to {out_dir / 'prompts.jsonl'} "
+              f"(a real run would make {len(all_rows)} LLM requests)")
     else:
         llm = ChatLLM(out_dir / "llm_cache.jsonl")
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            # llm.complete sends WikiSTAR's body: one user message, no temperature.
             futures = {pool.submit(llm.complete, r["Prompt"]): r for r in all_rows}
             for i, fut in enumerate(as_completed(futures), 1):
                 row = futures[fut]
                 try:
-                    row["Response"] = fut.result()
+                    row["Response"], row["Usage"] = fut.result()
                 except Exception as e:  # keep going; counted as a failure
-                    row["Response"], row["Error"] = "", str(e)
+                    row["Response"], row["Usage"], row["Error"] = "", None, str(e)
                 if i % 20 == 0 or i == len(futures):
                     print(f"[llm] {i}/{len(futures)}")
 
@@ -716,8 +623,8 @@ def main():
         for r in all_rows:
             keep = {k: r.get(k) for k in ("doc_key", "version", "Section", "Flexible_Match_Type",
                                           "Flexible_Previous_Section", "Flexible_Previous_Revision_ID",
-                                          "Flexible_Match_Distance", "Prompt_Type", "Response", "Error",
-                                          "Labels", "Explanations")}
+                                          "Flexible_Match_Distance", "Prompt_Type", "Response", "Usage",
+                                          "Error", "Labels", "Explanations")}
             keep["Pred_Names"] = sorted(pred_by_unit[(r["doc_key"], r["version"], r["Section"])])
             f.write(json.dumps(keep, ensure_ascii=False) + "\n")
 
@@ -745,6 +652,7 @@ def main():
         "lenient_parse": args.lenient_parse, "title_threshold": args.title_threshold,
         "content_threshold": args.content_threshold, "lookback": args.lookback,
     }
+    report["llm_usage"] = llm.usage.to_dict()
     (out_dir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print_report(report)

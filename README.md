@@ -8,6 +8,8 @@ CDC/
 ├── dataset/
 │   ├── data/                 # bản copy đầy đủ HKGC dataset_synth (65 bài)
 │   └── test/                 # split test: test_annotations.jsonl + revisions/ (11 bài)
+├── common/
+│   └── llm.py                # client LLM/embedding dùng chung + đếm request/token
 ├── baseline/
 │   └── wikistar/
 │       ├── run.py            # baseline WikiSTAR
@@ -94,6 +96,7 @@ Báo cáo gồm:
 - **Section level (semantic_transition)**: gộp nhãn thành `CONTRADICTION` / `DELETE` / `NO_CHANGE`.
 - **Document level**: gộp theo `(doc, version)`.
 - **Section level by version**: tách theo v1, v2, v3.
+- **LLM usage**: số request LLM và tổng token vào/ra (xem mục "Đo chi phí LLM" bên dưới).
 
 ### Cách chấm
 
@@ -102,3 +105,33 @@ HKGC gán nhãn theo đoạn văn, còn WikiSTAR gán nhãn theo section. Vì v�
 ### Lưu ý về dữ liệu
 
 `vi_417075` / v3, section "Ý nghĩa": annotation ghi `TIME_CONFLICT` nhưng `text_old == text_new` (thay đổi không được áp vào file), nên không phương pháp nào phát hiện được. Trần recall của `TIME_CONFLICT` trên v1–v3 vì vậy là 3/4.
+
+## Đo chi phí LLM (áp dụng cho mọi phương pháp)
+
+Mọi phương pháp (các baseline và `kgc.py`) gọi LLM qua `common/llm.py`, để chi phí được đo cùng một cách:
+
+```python
+from common.llm import ChatLLM, load_env, print_llm_usage
+
+llm = ChatLLM(out_dir / "llm_cache.jsonl")
+text, usage = llm.complete(prompt)              # hoặc llm.chat(messages, **params)
+...
+report["llm_usage"] = llm.usage.to_dict()       # ghi vào metrics.json
+print_llm_usage(report["llm_usage"])
+```
+
+Các trường trong `metrics.json` → `llm_usage` (**không tính request embedding**):
+
+| Trường | Ý nghĩa |
+|---|---|
+| `llm_requests` | số lần gọi LLM mà phương pháp cần (tính cả lần lấy từ cache) |
+| `api_calls_this_run` | số request thực sự gửi lên API trong lần chạy này |
+| `cache_hits` | số lần lấy từ cache |
+| `failed_requests` | số request vẫn lỗi sau khi thử lại (không có token) |
+| `prompt_tokens` | tổng token đầu vào |
+| `completion_tokens` | tổng token đầu ra (gồm cả reasoning token nếu API tính vào đây) |
+| `reasoning_tokens` | phần reasoning trong `completion_tokens`, nếu API có báo |
+| `total_tokens` | `prompt_tokens + completion_tokens` |
+| `requests_without_usage` | số response API không trả `usage`; khác 0 nghĩa là tổng token bị thiếu |
+
+Token lấy từ trường `usage` mà API trả về, được lưu kèm trong cache. Vì vậy chạy lại (lấy từ cache) vẫn báo đúng chi phí của phương pháp, còn `api_calls_this_run` cho biết lần đó thực sự tốn bao nhiêu request. Token của từng request cũng có trong `predictions.jsonl` (trường `Usage`).
