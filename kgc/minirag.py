@@ -2,6 +2,8 @@
 MiniRAG-style extraction and graph (https://github.com/HKUDS/MiniRAG,
 minirag/prompt.py and minirag/operate.py): the small LM only *extracts*.
 
+  chunking    as MiniRAG (kgc/chunking.py): 1200-token windows with 100 tokens
+              of overlap, cut per section so a chunk belongs to one section
   extraction  one call per chunk; the model lists entities and relationships as
               delimited records (not JSON), so a broken record is skipped and the
               rest is kept (MiniRAG's _handle_single_entity_extraction /
@@ -15,8 +17,9 @@ minirag/prompt.py and minirag/operate.py): the small LM only *extracts*.
               _merge_edges_then_upsert): entities with the same name are one
               node whose type is the majority vote over every mention; edges are
               merged per endpoint pair, keeping all descriptions and keywords;
-              every node and edge keeps the chunks (sections) it comes from.
-              Beyond MiniRAG: aliases are merged by embedding similarity, and
+              entity nodes and edges are linked to the *section* nodes that
+              mention them (MiniRAG links them to chunks; here the chunk is only
+              the unit read by the model). Beyond MiniRAG: aliases are merged by embedding similarity, and
               entities with the same typed value are one node.
 """
 from __future__ import annotations
@@ -126,15 +129,16 @@ def value_key(value) -> tuple | None:
 
 
 class EntityGraph:
-    """Entity nodes (majority-vote type, typed value, descriptions, chunks) and
-    relationship edges (descriptions, keywords, chunks)."""
+    """Entity nodes (majority-vote type, typed value, descriptions) linked to the
+    section nodes that mention them, and relationship edges (descriptions,
+    keywords, sections)."""
 
     def __init__(self):
         self.names: dict[str, str] = {}                     # node -> display name
         self.votes: dict[str, Counter] = defaultdict(Counter)
         self.values: dict[str, str] = {}
         self.desc: dict[str, set] = defaultdict(set)
-        self.chunks: dict[str, dict] = defaultdict(dict)    # node -> {loc: section}
+        self.secs: dict[str, set] = defaultdict(set)        # entity node -> section nodes
         self.edges: dict[tuple, dict] = {}
         self.alias: dict[str, str] = {}                     # key -> node
 
@@ -143,7 +147,8 @@ class EntityGraph:
         vk = value_key(ent.get("value"))
         return repr(vk) if vk else norm(ent["name"])
 
-    def add(self, ents: list[dict], rels: list[dict], loc: str, section: str) -> None:
+    def add(self, ents: list[dict], rels: list[dict], section: str) -> None:
+        """Records of one chunk of ``section``."""
         local = {}
         for e in ents:
             k = self.key(e)
@@ -156,7 +161,7 @@ class EntityGraph:
                 self.values.setdefault(k, e["value"])
             if e.get("description"):
                 self.desc[k].add(e["description"])
-            self.chunks[k][loc] = section
+            self.secs[k].add(section)
         for r in rels:
             a = local.get(norm(r["source"])) or norm(r["source"])
             b = local.get(norm(r["target"])) or norm(r["target"])
@@ -166,14 +171,14 @@ class EntityGraph:
                 if k not in self.names:                       # MiniRAG: endpoint without entity -> UNKNOWN
                     self.names[k] = name
                     self.votes[k]["other"] += 0
-                self.chunks[k][loc] = section
+                self.secs[k].add(section)
             e = self.edges.setdefault(tuple(sorted((a, b))), {"description": set(), "keywords": set(),
-                                                              "chunks": {}})
+                                                              "sections": set()})
             if r["description"]:
                 e["description"].add(r["description"])
             if r["keywords"]:
                 e["keywords"].add(r["keywords"])
-            e["chunks"][loc] = section
+            e["sections"].add(section)
 
     def canonicalize(self, embed_fn=None, threshold: float = 0.9) -> None:
         """Merge aliases (embedding cosine >= threshold; only names sharing a
@@ -205,16 +210,16 @@ class EntityGraph:
             if k in self.values:
                 merged.values.setdefault(node, self.values[k])
             merged.desc[node] |= self.desc[k]
-            merged.chunks[node].update(self.chunks[k])
+            merged.secs[node] |= self.secs[k]
         for (a, b), e in self.edges.items():
             na, nb = self.alias[a], self.alias[b]
             if na == nb:
                 continue
             m = merged.edges.setdefault(tuple(sorted((na, nb))), {"description": set(), "keywords": set(),
-                                                                 "chunks": {}})
+                                                                 "sections": set()})
             m["description"] |= e["description"]
             m["keywords"] |= e["keywords"]
-            m["chunks"].update(e["chunks"])
+            m["sections"] |= e["sections"]
         merged.alias = self.alias
         self.__dict__.update(merged.__dict__)
 
@@ -232,10 +237,11 @@ class EntityGraph:
     def edge(self, a: str, b: str) -> dict | None:
         return self.edges.get(tuple(sorted((a, b))))
 
-    def sections(self, node: str, exclude_locs: set = frozenset()) -> list[str]:
-        return list(dict.fromkeys(s for loc, s in self.chunks.get(node, {}).items() if loc not in exclude_locs))
+    def sections(self, node: str, exclude: set = frozenset()) -> list[str]:
+        return sorted(self.secs.get(node, set()) - set(exclude))
 
     def stats(self) -> dict:
         return {"entity_nodes": len(self.names), "relationship_edges": len(self.edges),
-                "chunk_links": sum(len(v) for v in self.chunks.values()),
-                "entities_in_several_sections": sum(1 for v in self.chunks.values() if len(set(v.values())) > 1)}
+                "section_nodes": len(set().union(*self.secs.values())) if self.secs else 0,
+                "entity_section_links": sum(len(v) for v in self.secs.values()),
+                "entities_in_several_sections": sum(1 for v in self.secs.values() if len(v) > 1)}

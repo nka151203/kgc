@@ -156,16 +156,17 @@ def print_report(report: dict) -> None:
               "extraction_parse_failures", "verify_parse_failures", "request_failures"):
         if k in run:
             print(f"  {k}: {run[k]}")
-    if run.get("kg") and run.get("label") != "kg":
+    if run.get("kg") and run.get("label") != "kg":          # --label llm: fact KG (kgc/graph.py)
         g = run["kg"]
         print(f"  KG: {g['entity_nodes']} entity nodes, {g['chunk_nodes']} chunk nodes, "
               f"{g['mentioned_in_edges']} mentioned_in edges; facts {g['raw_facts']} -> {g['merged_facts']} "
               f"after merging ({g['facts_in_several_chunks']} stated in several chunks); "
               f"{g['entities_in_several_sections']} entities mentioned in several sections")
-    if run.get("label") == "kg" and run.get("kg"):
+    if run.get("label") == "kg" and run.get("kg"):          # --label kg: entity graph (kgc/minirag.py)
         g = run["kg"]
         print(f"  KG: {g['entity_nodes']} entity nodes, {g['relationship_edges']} relationship edges, "
-              f"{g['chunk_links']} entity-chunk links, {g['entities_in_several_sections']} entities in several sections")
+              f"{g['section_nodes']} section nodes, {g['entity_section_links']} entity-section links, "
+              f"{g['entities_in_several_sections']} entities in several sections")
     print_standard_report(report)
     d = report["diagnostics"]
     if "rules" in d:                      # --label kg: graph diff

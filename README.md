@@ -19,7 +19,8 @@ CDC/
 │   └── llm_json.py           # đọc JSON từ output LLM
 ├── kgc/                      # KGC (v0 vs vk, cùng đầu vào/đầu ra với WikiSTAR)
 │   ├── run.py                # pipeline + CLI
-│   ├── minirag.py            # prompt trích xuất kiểu MiniRAG, parser, đồ thị thực thể
+│   ├── chunking.py           # cắt chunk theo token như MiniRAG (1200, chồng lấn 100)
+│   ├── minirag.py            # prompt trích xuất kiểu MiniRAG, parser, đồ thị thực thể–section
 │   ├── graphdiff.py          # so đồ thị -> nhãn (không có LLM phân loại)
 │   ├── values.py             # so giá trị ngày / khoảng thời gian / số đã chuẩn hóa
 │   └── ...                   # graph.py, compare.py, extract.py, verify.py: cho --label llm
@@ -36,10 +37,10 @@ CDC/
 
 ## Cài đặt
 
-Chỉ cần `requests`. Prompt và parser của WikiSTAR đã được copy nguyên văn vào `baseline/wikistar/wikistar_src/` (kèm LICENSE và sha256 trong README của thư mục đó), nên CDC chạy độc lập, không cần repo WikiSTAR.
+Cần `requests` và `tiktoken` (KGC cắt chunk bằng tokenizer gpt-4o giống MiniRAG; baseline không cần `tiktoken`). Prompt và parser của WikiSTAR đã được copy nguyên văn vào `baseline/wikistar/wikistar_src/` (kèm LICENSE và sha256 trong README của thư mục đó), nên CDC chạy độc lập, không cần repo WikiSTAR.
 
 ```bash
-pip install requests
+pip install requests tiktoken
 ```
 
 Điền `CDC/.env`. Endpoint phải tương thích OpenAI. `*_URL_BASE` là phần URL đứng trước `/chat/completions` hoặc `/embeddings`, thường kết thúc bằng `/v1`. Script tự nối thêm đuôi này:
@@ -172,19 +173,21 @@ Mục tiêu là chạy được với **SLM**. WikiSTAR đưa nguyên section c�
 
 1. **Ghép section** (`common/sections.py`): giống WikiSTAR, cho ra các section có thay đổi của vk kèm section trước đó.
 2. **Diff câu** (`common/diff.py`): các *hunk* (câu cũ, câu mới). Không còn hunk → `NO_CHANGE`.
-3. **Trích xuất kiểu MiniRAG** (`kgc/minirag.py`). Prompt và định dạng record theo MiniRAG:
+3. **Cắt chunk như MiniRAG** (`kgc/chunking.py`, chép `chunking_by_token_size` của MiniRAG): tokenizer `tiktoken` của gpt-4o, mỗi chunk `--chunk-tokens` (1200) token, chunk sau chồng lên chunk trước `--chunk-overlap` (100) token để giữ ngữ cảnh. Hai giá trị mặc định là của MiniRAG.
+   - **KG của bài gốc** (`--context`): mỗi section của v0 được cắt **riêng**, nên không chunk nào vắt qua hai section. Section ở đây là **section của WikiSTAR**, cùng tên với section mà phía chỗ sửa dùng. Text của một section là các đơn vị của nó (đoạn văn, infobox và bảng dạng `khóa: giá trị`) nối lại theo thứ tự. `full` lấy mọi đơn vị, `tables` chỉ lấy infobox và bảng, `none` không dựng KG. Cache dùng chung cho v1–v3.
+   - **Mỗi bên của chỗ sửa**: các câu cũ bị sửa và các câu mới, mỗi bên cắt chunk theo cùng cách.
+4. **Trích xuất kiểu MiniRAG** (`kgc/minirag.py`): 1 request cho mỗi chunk, prompt và định dạng record theo MiniRAG:
    - bản ghi thực thể: `("entity"<|>tên<|>loại<|>mô tả<|>giá trị)`;
    - bản ghi quan hệ: `("relationship"<|>nguồn<|>đích<|>mô tả<|>từ khóa)`.
 
-   Loại thực thể là `person/location/event/time/quantity/other`, định nghĩa bằng chính taxonomy. Thời gian và số lượng có thêm **giá trị chuẩn hóa** (ngày `YYYY-MM-DD` với phần chưa biết là `X`, khoảng thời gian theo ISO 8601, số dạng thuần; `kgc/values.py`). Mỗi request chỉ đọc một đoạn ngắn:
-   - **KG của bài gốc** (`--context`): `full` lấy mọi đơn vị của `v0` (đoạn văn, infobox, bảng), mỗi đơn vị 1 request, có cache, dùng chung cho v1–v3; `tables` chỉ lấy infobox và bảng; `none` không dựng KG;
-   - **mỗi bên của chỗ sửa**: 1 request cho các câu cũ bị sửa, 1 request cho các câu mới.
-4. **Dựng đồ thị**, gộp theo luật của MiniRAG:
+   Loại thực thể là `person/location/event/time/quantity/other`, định nghĩa bằng chính taxonomy. Thời gian và số lượng có thêm **giá trị chuẩn hóa** (ngày `YYYY-MM-DD` với phần chưa biết là `X`, khoảng thời gian theo ISO 8601, số dạng thuần; `kgc/values.py`).
+
+   **Dựng đồ thị**, gộp theo luật của MiniRAG:
    - loại của thực thể lấy theo đa số phiếu trên mọi lần nhắc;
    - các cạnh giữa cùng một cặp thực thể được gộp, giữ mọi mô tả và từ khóa;
-   - mỗi node nối với các chunk (đoạn, section) nhắc đến nó, nên thực thể được nhắc lại ở nhiều section chỉ là **một node**;
+   - **node thực thể nối với node section** nhắc đến nó (MiniRAG nối với chunk; ở đây chunk chỉ là phần SLM đọc). Thực thể được nhắc lại ở nhiều section là một node nối với nhiều node section; cạnh quan hệ cũng giữ các section của nó;
    - tên gọi khác được gộp bằng embedding (`--alias-threshold`), chỉ so các cặp có chung từ hoặc là chữ viết tắt của nhau;
-   - giá trị có kiểu chỉ gộp khi giống hệt nhau.
+   - giá trị có kiểu chỉ gộp khi giống hệt nhau. Chunk chồng lấn làm một thực thể được trích hai lần, và hai lần đó tự gộp vào cùng node.
 5. **So đồ thị** (`kgc/graphdiff.py`) giữa đồ thị câu cũ `G_old` và đồ thị câu mới `G_new`. KG của bài dùng để giải tên và bỏ phiếu loại.
    - Thực thể của hai bên được **coi là một** khi: cùng node trong KG, hoặc giá trị tương thích (`1968-07-15` ~ `1968-XX-XX`), hoặc là tên gọi khác của nhau.
    - Chỉ xét thực thể có chữ bị diff đánh dấu là đổi. Phần còn lại là câu không đổi được trích lại.
@@ -216,23 +219,24 @@ python CDC/kgc/run.py --label llm                # ablation: LLM phân loại
 python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg_full/metrics.json
 ```
 
-Siêu tham số: `--alias-threshold` (0.9, gộp tên gọi khác), `--relation-threshold` (0.8, quan hệ đổi nghĩa), `--title-threshold`/`--content-threshold`/`--lookback` (của linker, giống WikiSTAR). Chỉ dùng cho `--label llm`: `--top-k`, `--max-candidates`, `--sim-threshold`.
+Siêu tham số: `--chunk-tokens` (1200) và `--chunk-overlap` (100) của MiniRAG, `--alias-threshold` (0.9, gộp tên gọi khác), `--relation-threshold` (0.8, quan hệ đổi nghĩa), `--title-threshold`/`--content-threshold`/`--lookback` (của linker, giống WikiSTAR). Chỉ dùng cho `--label llm`: `--top-k`, `--max-candidates`, `--sim-threshold`.
 
 **Số request** trên toàn bộ dữ liệu (v1–v3), sau khi bỏ prompt trùng:
 
 | Cấu hình | KG của bài | Trích chỗ sửa | Phân loại bằng LLM | Tổng |
 |---|---|---|---|---|
-| `--context full` | 606 | 976 | 0 | 1.582 |
-| `--context tables` | 62 | 1.015 | 0 | 1.077 |
-| `--context none` | 0 | 1.015 | 0 | 1.015 |
+| `--context full` (540 section → 752 chunk) | 752 | 1.122 | 0 | 1.874 |
+| `--context tables` (62 section → 65 chunk) | 65 | 1.143 | 0 | 1.208 |
+| `--context none` | 0 | 1.143 | 0 | 1.143 |
 | WikiSTAR | – | – | 538 | 538 |
 
-KGC tốn nhiều request hơn, nhưng **mỗi request ngắn hơn nhiều**. Đây là điều quyết định với SLM. Độ dài prompt ước lượng từ dry-run (số ký tự / 4; token thật phụ thuộc tokenizer):
+KGC tốn nhiều request hơn, nhưng **mỗi request ngắn và bị chặn trên** (chunk ≤ 1200 token, cộng khoảng 900 token hướng dẫn). Đây là điều quyết định với SLM. Số token của prompt đo từ dry-run bằng tokenizer o200k (gpt-4o); số thật phụ thuộc tokenizer của model:
 
 | | trung bình | p50 | p90 | max |
 |---|---|---|---|---|
-| WikiSTAR (cả section cũ + mới) | ~2.550 | ~2.100 | ~4.230 | ~11.700 |
-| KGC (một đoạn hoặc một bên chỗ sửa) | ~1.300 | – | ~2.000 | ~6.200 |
+| WikiSTAR (cả section cũ + mới) | 2.833 | 2.275 | 5.072 | **15.254** |
+| KGC, KG của bài | 1.587 | 1.532 | 2.097 | 2.220 |
+| KGC, chỗ sửa (mỗi bên) | ~1.290 | ~1.150 | 2.089 | 2.107 |
 
 Khi chạy thật, `metrics.json` → `llm_usage.prompt_tokens_per_request` ghi phân bố này theo token của API.
 
@@ -241,7 +245,7 @@ Khi chạy thật, `metrics.json` → `llm_usage.prompt_tokens_per_request` ghi 
 - với đoạn contradiction và INFO_LOSS: section có được gửi không, có phát hiện không, có đúng nhãn không;
 - số đoạn PARAPHRASE mà section không có phát hiện nào.
 
-Báo cáo in thêm thống kê KG: số node thực thể, cạnh quan hệ, liên kết thực thể–chunk, số thực thể được nhắc ở nhiều section.
+Báo cáo in thêm thống kê KG: số node thực thể, cạnh quan hệ, node section, liên kết thực thể–section, số thực thể được nhắc ở nhiều section.
 
 Kết quả: `predictions.jsonl` (mỗi section: nhãn, hunk, thực thể của hai bên, các phát hiện kèm phép so và câu bị sửa), `paragraph_predictions.jsonl`, `metrics.json`.
 
