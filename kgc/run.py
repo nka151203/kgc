@@ -1,46 +1,37 @@
 """
-KGC: conflict detection between two revisions (v0, vk) with a knowledge graph
-of facts. Same input and output as the WikiSTAR baseline (v0 and vk in, HKGC
-labels per paragraph out), scored by the same evaluator.
+KGC: conflict detection between two revisions (v0, vk) with a knowledge graph.
+Same input and output as the WikiSTAR baseline (v0 and vk in, HKGC labels per
+paragraph out, multi-label like WikiSTAR), scored by the same evaluator.
 
-Per (doc, vk):
-  1. mapping  : WikiSTAR fetch + FlexibleRevisionLinker (common/sections.py,
-                the code the WikiSTAR baseline runs) -> changed sections of vk
-                with their previous section; no previous section -> NO_CHANGE
-  2. diff     : sentence diff of the two sections (common/diff.py, the same
-                hunks the diff+LLM baseline gets); no hunk -> NO_CHANGE
-  3. context  : KG of the original article: facts of every v0 unit (paragraphs,
-                infobox, tables; --context full, LLM, cached) or of its tables
-                only (--context tables, rules), or none (--context none)
-  4. pairs    : one LLM call per changed section extracts aligned
-                (old fact, new fact) pairs from the hunks
-  5. compare  : every field compared (subject, relation, object, time) ->
-                change / removal / addition candidates; none -> NO_CHANGE.
-                --label kg: fields resolved against the KG first (same entity
-                node = same; dates / numbers / durations as typed values)
-  6. decide   : --label kg (default, kgc/decide.py): the KG settles what it
-                can (same subject and relation on both sides with an entity of
-                the article swapped for another, or a typed date / number
-                replaced; candidate not touching the diff, or removed fact
-                still stated -> same) and types the rest (entity type over
-                the article, typed values); only the
-                remaining "ambiguous" candidates go to one LLM call per
-                section, with what the KG knows about their values.
-                --label llm (ablation, previous design): one LLM call per
-                section verifies and types every candidate
-  7. predict  : ranked labels per section (diff overlap, rule-certain first);
-                every label is kept (multi-label, like WikiSTAR); section labels ->
-                paragraphs with WikiSTAR's projection (unchanged paragraph ->
-                NONE, NO_CHANGE -> PARAPHRASE)
+--label kg (default): the (small) LM only extracts, as in MiniRAG; every label
+comes from the graph.
+  1. mapping  : WikiSTAR fetch + FlexibleRevisionLinker (common/sections.py) ->
+                changed sections of vk with their previous section
+  2. diff     : sentence diff of the two sections (common/diff.py); no hunk ->
+                NO_CHANGE
+  3. extract  : MiniRAG-style entity / relationship records (kgc/minirag.py),
+                one call per unit of v0 (the article's KG, cached, shared by v1-v3;
+                --context) and one per side of each edit (original / revised
+                changed sentences)
+  4. graph    : MiniRAG merge (majority-vote entity types, merged edges, chunk
+                links) + alias merging by embedding + typed values
+  5. graph diff (kgc/graphdiff.py): substitution of an entity by another of the
+                same type -> {TYPE}_CONFLICT; entity or citation marker gone ->
+                INFO_LOSS; relationship changed meaning -> EVENT_CONFLICT; new
+                entity contradicting the KG -> {TYPE}_CONFLICT; none -> NO_CHANGE
+  6. predict  : section labels -> paragraphs with WikiSTAR's projection
+
+--label llm (ablation): fact pairs of each edit + KG context, and one LLM call
+per section verifies and types every candidate.
 
 LLM requests and tokens are counted by common/llm.py (embedding requests are not).
 
 Usage
-  python CDC/kgc/run.py --dry-run           # request estimate per step, no API
+  python CDC/kgc/run.py --dry-run           # request estimate, no API
   python CDC/kgc/run.py --limit-docs 2      # quick check
   python CDC/kgc/run.py                     # all 65 articles, v1 v2 v3
-  python CDC/kgc/run.py --context none      # ablation: no KG (rules on typed values only)
-  python CDC/kgc/run.py --label llm         # ablation: the LLM decides every candidate
+  python CDC/kgc/run.py --context none      # ablation: no article KG (edit graphs only)
+  python CDC/kgc/run.py --label llm         # ablation: the LLM classifies
   python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg_full/metrics.json
 
 The LLM cache is CDC/result/kgc/<model>/llm_cache.jsonl (shared by every
@@ -68,17 +59,10 @@ from common.data import load_annotations, v0_units  # noqa: E402
 from common.sections import NO_CHANGE, paragraph_section, project_to_paragraphs, section_pairs  # noqa: E402
 from kgc.compare import (ContextKG, candidates, edited_values, embed_strings_for_pairs,  # noqa: E402
                          parse_pairs, table_facts)
-from kgc.decide import changed_tokens, decide, kg_candidates, kg_note, section_labels  # noqa: E402
-from kgc.evaluate import diagnostics, print_report  # noqa: E402
+from kgc.evaluate import diagnostics, graph_diagnostics, print_report  # noqa: E402
 from kgc.extract import build_extract_prompt, parse_facts  # noqa: E402
 from kgc.prompts import PAIR_EXTRACT_PROMPT, VALUE_RULES, type_definitions  # noqa: E402
 from kgc.verify import build_verify_prompt, parse_verdicts  # noqa: E402
-
-
-# rules whose conflict type comes from the KG (entity type over the article) or
-# from a typed value (date -> TIME, number -> QUANTITY): the LLM judges conflict
-# vs same, the type stays. Every other rule leaves the type to the LLM.
-KG_TYPED_RULES = {"entity_changed", "date_changed", "number_changed"}
 
 
 class CachedEmbedder:
@@ -111,8 +95,9 @@ def run_pool(fn, jobs: list, workers: int, label: str) -> list:
     return results
 
 
-def run(args, annotations, doc_keys, titles, out_dir):
-    """v0 vs vk: WikiSTAR section mapping -> sentence diff -> fact pairs -> KG context -> verification."""
+def run_llm(args, annotations, doc_keys, titles, out_dir):
+    """--label llm (ablation): WikiSTAR section mapping -> sentence diff -> fact pairs -> KG context ->
+    LLM verification of every candidate."""
     embedder = CachedEmbedder(Embedder()) if embedding_configured() else None
     kg_embed = None if args.no_embed else embedder
 
@@ -199,10 +184,7 @@ def run(args, annotations, doc_keys, titles, out_dir):
             if pairs is None:
                 n_extract_fail += 1
         u["extract_failed"] = pairs is None
-        if args.label == "kg":    # fields resolved against the KG (entity nodes, typed values)
-            u["candidates"] = kg_candidates(pairs or [], ctx_kg.get(u["key"][0]), args.max_candidates)
-        else:
-            u["candidates"] = candidates(pairs or [], args.max_candidates)
+        u["candidates"] = candidates(pairs or [], args.max_candidates)
     if kg_embed is not None:   # warm the cache in large batches
         kg_embed([s for u in with_hunks for s in embed_strings_for_pairs(u["candidates"])])
 
@@ -228,36 +210,22 @@ def run(args, annotations, doc_keys, titles, out_dir):
                             found.append(g)
         return found[:args.top_k], ment
 
-    # ---- 5. decisions: KG rules (--label kg) and LLM verification ----
+    # ---- 5. LLM verification of every candidate ----
     verify_jobs = []
     for u in with_hunks:
         if not u["candidates"]:
             continue
         d = u["key"][0]
         exclude = edited_locs(u)
-        if args.label == "kg":
-            chg_old, chg_new = changed_tokens(u["hunks"])
-            for c in u["candidates"]:
-                dec = decide(c, ctx_kg.get(d), chg_old, chg_new, u["old"], u["new"])
-                c["extracted_type"] = c["type"]
-                c.update(dec, type=dec["type"] or c["type"])   # KG type when the rules give one
-            ask = [c for c in u["candidates"] if c["verdict"] == "ambiguous"]
-        else:
-            ask = u["candidates"]
-        if not ask:
-            continue
-        context, mentions, notes = [], [], []
+        ask = u["candidates"]
+        context, mentions = [], []
         for c in ask:
             c["context"], c["mentions"] = kg_context(u, c, exclude)
             context.append(c["context"])
             mentions.append(c["mentions"])
-            if args.label == "kg":
-                c["kg_note"] = kg_note(c, ctx_kg.get(d), exclude)
-                notes.append(c["kg_note"])
         verify_jobs.append((u, ask, build_verify_prompt(titles[d], u["section"], u["hunks_text"], ask, context,
-                                                        mentions, notes if args.label == "kg" else None)))
-    print(f"[decide] {len(verify_jobs)} of {len(units)} changed sections go to LLM verification "
-          f"(label={args.label})")
+                                                        mentions)))
+    print(f"[verify] {len(verify_jobs)} of {len(units)} changed sections go to LLM verification")
     raw = run_pool(lambda job: llm.complete(job[2]), verify_jobs, args.workers, "verify")
     n_verify_fail = 0
     for (u, ask, _), res in zip(verify_jobs, raw):
@@ -269,16 +237,7 @@ def run(args, annotations, doc_keys, titles, out_dir):
             if verdicts is None:
                 n_verify_fail += 1
         for k, c in enumerate(ask):
-            if args.label == "kg":
-                c["asked_llm"] = True
-                kg_type = c["type"]
-                vd = verdicts[k] if verdicts else {"verdict": "same", "type": None, "reason": "verification failed"}
-                c.update(vd)
-                if c["verdict"] == "conflict" and (c["rule"] in KG_TYPED_RULES or not c["type"]):
-                    c["type"] = kg_type          # the KG types the value; the LLM only judges it
-                if c["verdict"] == "untyped":
-                    c["verdict"], c["type"] = "conflict", kg_type
-            elif verdicts:
+            if verdicts:
                 c.update(verdicts[k])
 
     # ---- 6. section labels -> paragraphs (WikiSTAR's projection) ----
@@ -286,13 +245,10 @@ def run(args, annotations, doc_keys, titles, out_dir):
     with (run_dir / "predictions.jsonl").open("w", encoding="utf-8") as f:
         for u in units:
             cands = u.get("candidates", [])
-            if args.label == "kg":
-                ranked = section_labels(cands)
-            else:
-                ranked = list(dict.fromkeys(f"{c['type']}_CONFLICT" for c in cands
-                                            if c.get("verdict") == "conflict" and c.get("type")))
-                if not ranked and any(c.get("verdict") == "removed" for c in cands):
-                    ranked = ["INFO_LOSS"]
+            ranked = list(dict.fromkeys(f"{c['type']}_CONFLICT" for c in cands
+                                        if c.get("verdict") == "conflict" and c.get("type")))
+            if not ranked and any(c.get("verdict") == "removed" for c in cands):
+                ranked = ["INFO_LOSS"]
             labs = set(ranked) or {NO_CHANGE}
             pred_by_section[u["key"]] = labs
             rec = {"key": u["key"], "pred": ranked or [NO_CHANGE], "match_type": u["match_type"],
@@ -300,10 +256,7 @@ def run(args, annotations, doc_keys, titles, out_dir):
                    "candidates": [{"kind": c["kind"], "type": c["type"], "fields": c["fields"],
                                    "old": c["old"], "new": c["new"], "verdict": c.get("verdict"),
                                    "verdict_type": c.get("type") if c.get("verdict") == "conflict" else None,
-                                   "extracted_type": c.get("extracted_type"),
-                                   "rule": c.get("rule"), "certain": c.get("certain"), "touch": c.get("touch"),
-                                   "asked_llm": c.get("asked_llm", args.label == "llm" and "verdict" in c),
-                                   "kg_note": c.get("kg_note"), "paired_from": c.get("paired_from"),
+
                                    "reason": c.get("reason"), "n_context": len(c.get("context", [])),
                                    "mentions": c.get("mentions", {}),
                                    "context": [{"subject": g["subject"], "relation": g["relation"],
@@ -349,6 +302,135 @@ def run(args, annotations, doc_keys, titles, out_dir):
     print(f"\nresults: {run_dir}")
 
 
+def run_graph(args, annotations, doc_keys, titles, out_dir):
+    """--label kg (default): MiniRAG-style extraction by the (small) LM, labels from a graph diff."""
+    from kgc.graphdiff import Resolver, diff, section_labels
+    from kgc.minirag import EntityGraph, build_prompt, parse_records
+
+    embedder = CachedEmbedder(Embedder()) if embedding_configured() else None
+    kg_embed = None if args.no_embed else embedder
+
+    # ---- 1. WikiSTAR fetch + linking -> section pairs; sentence diff ----
+    units, sections = section_pairs(args.data, doc_keys, args.versions, embedder, args.title_threshold,
+                                    args.content_threshold, args.lookback)
+    for u in units:
+        u["hunks"] = hunks(u["old"], u["new"]) if u["old"] is not None else []
+    with_hunks = [u for u in units if u["hunks"]]
+    match_types = dict(Counter(u["match_type"] for u in units))
+
+    # ---- 2. extraction requests: every unit of v0 (the article's KG) + both sides of each edit ----
+    kg_units = {d: [x for x in v0_units(args.data, d)
+                    if args.context == "full" or (args.context == "tables" and x["kind"] != "paragraph")]
+                for d in doc_keys}
+    prompts: dict[str, object] = {}
+    for d, us in kg_units.items():
+        for x in us:
+            x["prompt"] = build_prompt(titles[d], x["section"], x["text"])
+            prompts.setdefault(x["prompt"], None)
+    n_kg = len(prompts)
+    for u in with_hunks:
+        d = u["key"][0]
+        for side in ("old", "new"):
+            text = "\n".join(h[side] for h in u["hunks"] if h[side])
+            u[f"{side}_prompt"] = build_prompt(titles[d], u["section"], text) if text else None
+            if text:
+                prompts.setdefault(u[f"{side}_prompt"], None)
+    print(f"[prep] {len(units)} changed sections (match types {match_types}), {len(with_hunks)} with hunks; "
+          f"context={args.context}: {n_kg} KG extraction requests, {len(prompts) - n_kg} edit extraction "
+          f"requests; no LLM classification")
+    if args.dry_run:
+        with (out_dir / "prompts.jsonl").open("w", encoding="utf-8") as f:
+            for d, us in kg_units.items():
+                for x in us:
+                    f.write(json.dumps({"step": "kg", "doc_key": d, "loc": x["loc"], "prompt": x["prompt"]},
+                                       ensure_ascii=False) + "\n")
+            for u in with_hunks:
+                for side in ("old", "new"):
+                    if u[f"{side}_prompt"]:
+                        f.write(json.dumps({"step": f"edit_{side}", "key": u["key"], "prompt": u[f"{side}_prompt"]},
+                                           ensure_ascii=False) + "\n")
+        print(f"[dry-run] {len(prompts)} extraction requests ({n_kg} KG + {len(prompts) - n_kg} edit). "
+              f"Prompts: {out_dir / 'prompts.jsonl'}")
+        return
+
+    llm = ChatLLM(out_dir / "llm_cache.jsonl")       # one cache per model, shared by every configuration
+    run_dir = out_dir / f"kg_{args.context}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    keys = list(prompts)
+    raw = run_pool(lambda prompt: llm.complete(prompt), keys, args.workers, "extract")
+    n_request_fail = n_empty = 0
+    for k, res in zip(keys, raw):
+        if isinstance(res, Exception):
+            n_request_fail += 1
+            prompts[k] = ([], [])
+        else:
+            prompts[k] = parse_records(res[0])
+            n_empty += not (prompts[k][0] or prompts[k][1])
+
+    # ---- 3. the article's KG (MiniRAG merge + aliases), one per document ----
+    kgs, resolvers = {}, {}
+    for d in doc_keys:
+        if args.context == "none":
+            kgs[d] = None
+        else:
+            g = EntityGraph()
+            for x in kg_units[d]:
+                g.add(*prompts[x["prompt"]], loc=x["loc"], section=x["section"])
+            g.canonicalize(kg_embed, args.alias_threshold)
+            kgs[d] = g
+        resolvers[d] = Resolver(kgs[d], kg_embed, args.alias_threshold)
+
+    # ---- 4. graph diff of each edit -> labels ----
+    pred_by_section, records = {}, []
+    with (run_dir / "predictions.jsonl").open("w", encoding="utf-8") as f:
+        for u in units:
+            d, v, sec = u["key"]
+            findings = []
+            if u["hunks"]:
+                g_old, g_new = EntityGraph(), EntityGraph()
+                if u["old_prompt"]:
+                    g_old.add(*prompts[u["old_prompt"]], loc="edit_old", section=sec)
+                if u["new_prompt"]:
+                    g_new.add(*prompts[u["new_prompt"]], loc="edit_new", section=sec)
+                findings = diff(g_old, g_new, kgs[d], resolvers[d], u["hunks"], u["new"], args.relation_threshold)
+                u["n_entities"] = (len(g_old.names), len(g_new.names))
+            ranked = section_labels(findings)
+            pred_by_section[u["key"]] = set(ranked) or {NO_CHANGE}
+            rec = {"key": u["key"], "pred": ranked or [NO_CHANGE], "match_type": u["match_type"],
+                   "hunks": u["hunks"], "entities": u.get("n_entities"), "findings": findings}
+            records.append(rec)
+            f.write(json.dumps({"doc_key": d, "version": v, "section": sec, **{k: rec[k] for k in
+                                ("match_type", "pred", "hunks", "entities", "findings")}},
+                               ensure_ascii=False) + "\n")
+    para_preds = project_to_paragraphs(annotations, pred_by_section, sections)
+    with (run_dir / "paragraph_predictions.jsonl").open("w", encoding="utf-8") as f:
+        for (d, v, p), labs in sorted(para_preds.items()):
+            f.write(json.dumps({"doc_key": d, "version": v, "paragraph_idx": p, "pred": sorted(labs)},
+                               ensure_ascii=False) + "\n")
+
+    gold = gold_units(annotations)
+    report = evaluate(gold, para_preds)
+    para_section = {(a["doc_key"], a["rev_new_id"], int(a["paragraph_idx"])): paragraph_section(a, sections)
+                    for a in annotations}
+    report["diagnostics"] = graph_diagnostics(gold, records, para_section, para_preds)
+    report["run"] = {
+        "llm_model": os.environ.get("LLM_MODEL_NAME"),
+        "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME") if embedder else None,
+        "versions": args.versions, "docs": len(doc_keys), "label": "kg", "context": args.context,
+        "changed_sections": len(units), "match_types": match_types, "kg_requests": n_kg,
+        "edit_requests": len(prompts) - n_kg, "empty_extractions": n_empty, "request_failures": n_request_fail,
+        "kg": ({k: sum(g.stats()[k] for g in kgs.values() if g) for k in
+                ("entity_nodes", "relationship_edges", "chunk_links", "entities_in_several_sections")}
+               if any(kgs.values()) else None),
+        "params": {k: getattr(args, k) for k in ("context", "alias_threshold", "relation_threshold", "no_embed",
+                                                 "title_threshold", "content_threshold", "lookback")},
+    }
+    report["llm_usage"] = llm.usage.to_dict()
+    (run_dir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    print_report(report)
+    print(f"\nresults: {run_dir}")
+
+
 def main():
     ap = argparse.ArgumentParser(description="KGC: conflict detection between v0 and vk with a fact KG")
     ap.add_argument("--data", type=Path, default=CDC_DIR / "dataset" / "data")
@@ -358,10 +440,12 @@ def main():
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--limit-docs", type=int, default=None)
     ap.add_argument("--context", choices=["full", "tables", "none"], default="full",
-                    help="KG context from every unit of v0 (LLM), from its tables only (rules), or none")
+                    help="the article's KG from every unit of v0, from its tables / infobox only, or none")
     ap.add_argument("--label", choices=["kg", "llm"], default="kg",
-                    help="kg: labels from KG rules, the LLM only settles what they cannot; "
-                         "llm: the LLM verifies and types every candidate (previous design, ablation)")
+                    help="kg: MiniRAG-style extraction, labels from a graph diff, no LLM classification; "
+                         "llm: fact pairs + LLM verification of every candidate (ablation)")
+    ap.add_argument("--relation-threshold", type=float, default=0.8,
+                    help="--label kg: embedding similarity under which a relationship has changed meaning")
     ap.add_argument("--max-candidates", type=int, default=12, help="claims sent to the verifier per paragraph")
     ap.add_argument("--top-k", type=int, default=3, help="related KG facts shown per claim")
     ap.add_argument("--sim-threshold", type=float, default=0.5,
@@ -392,7 +476,7 @@ def main():
     model_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", os.environ.get("LLM_MODEL_NAME", "")) or "dry-run"
     out_dir = args.out / ("dry-run" if args.dry_run else model_tag)
     out_dir.mkdir(parents=True, exist_ok=True)
-    run(args, annotations, doc_keys, titles, out_dir)
+    (run_graph if args.label == "kg" else run_llm)(args, annotations, doc_keys, titles, out_dir)
 
 
 if __name__ == "__main__":

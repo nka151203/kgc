@@ -13,10 +13,16 @@ CDC/
 │   ├── parse.py              # chia đoạn đúng như HKGC (+ bảng, infobox)
 │   ├── sections.py           # ghép section của WikiSTAR (fetch + linker) + chiếu nhãn xuống đoạn
 │   ├── data.py               # đọc annotation, các đơn vị của bài gốc
+│   ├── length_analysis.py    # điểm theo độ dài section, cho mọi phương pháp
 │   ├── diff.py               # diff mức câu: hunk + từ bị đổi (diff+LLM và KGC dùng chung)
 │   ├── labels.py             # định nghĩa nhãn gửi LLM (lấy từ taxonomy của WikiSTAR + PARAPHRASE)
 │   └── llm_json.py           # đọc JSON từ output LLM
-├── kgc/                      # phương pháp KG (v0 vs vk, cùng đầu vào/đầu ra với WikiSTAR)
+├── kgc/                      # KGC (v0 vs vk, cùng đầu vào/đầu ra với WikiSTAR)
+│   ├── run.py                # pipeline + CLI
+│   ├── minirag.py            # prompt trích xuất kiểu MiniRAG, parser, đồ thị thực thể
+│   ├── graphdiff.py          # so đồ thị -> nhãn (không có LLM phân loại)
+│   ├── values.py             # so giá trị ngày / khoảng thời gian / số đã chuẩn hóa
+│   └── ...                   # graph.py, compare.py, extract.py, verify.py: cho --label llm
 ├── baseline/
 │   ├── wikistar/
 │   │   ├── run.py            # baseline WikiSTAR
@@ -154,73 +160,107 @@ python CDC/baseline/diff_llm/run.py --eval-only CDC/result/diff_llm/<model>/metr
 
 Toàn bộ dữ liệu: 538 section có thay đổi, 535 request (3 section không còn hunk). Kết quả: `CDC/result/diff_llm/<model>/` (`predictions.jsonl` theo section, `paragraph_predictions.jsonl`, `metrics.json`, `llm_cache.jsonl`).
 
-## KGC: phát hiện xung đột bằng KG của fact
+## KGC: SLM chỉ trích xuất, KG quyết định nhãn
 
-`kgc/run.py` nhận cùng đầu vào với WikiSTAR (`v0` và `vk`), dùng cùng bước ghép section, dự đoán cùng nhãn và được chấm bằng cùng bộ chấm. Cache LLM nằm ở `CDC/result/kgc/<model>/llm_cache.jsonl`, dùng chung cho mọi cấu hình; kết quả của từng cấu hình nằm ở `CDC/result/kgc/<model>/<label>_<context>/` (ví dụ `kg_full/`, `llm_full/`, `kg_none/`).
+Mục tiêu là chạy được với **SLM**. WikiSTAR đưa nguyên section cũ và section mới vào một prompt, rồi bắt model vừa đọc vừa phân loại. Section càng dài thì việc này càng khó với model nhỏ. KGC chia việc ra:
+- SLM chỉ **trích thực thể và quan hệ** từ những đoạn ngắn, theo kiểu MiniRAG;
+- **nhãn do phép so đồ thị quyết định**, không có lần gọi LLM nào để phân loại.
 
-**Pipeline** (`kgc/run.py`, `kgc/compare.py`), cho mỗi cặp `(v0, vk)`:
+`kgc/run.py` nhận cùng đầu vào với WikiSTAR (`v0` và `vk`), dùng cùng bước ghép section, dự đoán đa nhãn như WikiSTAR, và được chấm bằng cùng bộ chấm. Cache LLM nằm ở `CDC/result/kgc/<model>/llm_cache.jsonl`, dùng chung cho mọi cấu hình. Kết quả của từng cấu hình nằm ở `CDC/result/kgc/<model>/<label>_<context>/` (ví dụ `kg_full/`, `kg_none/`, `llm_full/`).
 
-1. **Ghép section** (`common/sections.py`, mục trên): các section có thay đổi của vk, mỗi section kèm section trước đó.
-2. **Diff câu** (`common/diff.py`): các *hunk* (câu cũ, câu mới) kèm danh sách từ bị đổi, giống hệt baseline diff + LLM. Không còn hunk → `NO_CHANGE`.
-3. **KG của bài gốc** (`--context`), dựng một lần cho mỗi bài:
-   - `full` (mặc định): trích fact từ mọi đơn vị của `v0` (đoạn văn, infobox, bảng), mỗi đơn vị 1 request, có cache. Loại fact được định nghĩa bằng chính taxonomy (`common/labels.py`); mỗi fact có thêm giá trị chuẩn hóa (`value`) và thời gian chuẩn hóa (`time`);
-   - `tables`: chỉ fact của infobox và bảng, đổi bằng luật, không tốn request;
-   - `none`: không có ngữ cảnh.
+**Pipeline** (`--label kg`, mặc định), cho mỗi cặp `(v0, vk)`:
 
-   Đồ thị có hai loại node, theo kiểu MiniRAG (`kgc/graph.py`):
-   - **node thực thể**: tên đã chuẩn hóa, các tên gọi khác được gộp bằng embedding (chỉ so các cặp tên có chung từ hoặc là chữ viết tắt của nhau); mỗi node mang loại theo vai trò của nó trong các fact của cả bài;
-   - **node chunk**: đơn vị chứa fact (đoạn văn, infobox, bảng), kèm tên section.
+1. **Ghép section** (`common/sections.py`): giống WikiSTAR, cho ra các section có thay đổi của vk kèm section trước đó.
+2. **Diff câu** (`common/diff.py`): các *hunk* (câu cũ, câu mới). Không còn hunk → `NO_CHANGE`.
+3. **Trích xuất kiểu MiniRAG** (`kgc/minirag.py`). Prompt và định dạng record theo MiniRAG:
+   - bản ghi thực thể: `("entity"<|>tên<|>loại<|>mô tả<|>giá trị)`;
+   - bản ghi quan hệ: `("relationship"<|>nguồn<|>đích<|>mô tả<|>từ khóa)`.
 
-   Cạnh *mentioned_in* nối thực thể với mọi chunk nhắc đến nó, nên một thực thể nối được tất cả các section nhắc lại nó. Cạnh fact `thực thể —quan hệ→ giá trị` được **gộp giữa các section**: cùng (thực thể, quan hệ, giá trị, thời gian) thì thành một cạnh, giữ danh sách nguồn (section, câu gốc).
-4. **Trích cặp fact:** mỗi section tốn 1 request. LLM đọc các hunk và trả về các cặp `(fact cũ, fact mới)` về cùng một chi tiết, nên hai fact của một cặp thẳng hàng ngay từ đầu.
-5. **So mọi trường** của cặp: `subject`, `relation`, `object`, `time`.
-   - có trường khác → ứng viên *change*; chỉ có fact cũ → *removal*; chỉ có fact mới → *addition*; không có ứng viên → `NO_CHANGE`, không gọi LLM.
-   - Với `--label kg`, một trường chỉ bị coi là khác **sau khi KG giải quyết**: hai tên cùng một node thực thể (đã gộp tên gọi khác) là giống nhau; ngày, giờ, khoảng thời gian và số được so theo **giá trị chuẩn hóa** mà bước trích ghi ra (`kgc/values.py`: ngày `YYYY-MM-DD` với phần chưa biết là `X`, khoảng thời gian theo ISO 8601, số dạng thuần), nên `"1968-07-15"` và `"1968-XX-XX"` tương thích. Một fact bị xóa và một fact được thêm có cùng chủ thể (node) và cùng quan hệ được ghép thành một *change*.
-6. **Quyết định nhãn bằng KG** (`--label kg`, mặc định; `kgc/decide.py`). Không có luật riêng cho ngôn ngữ, lĩnh vực hay dataset; tri thức về nhãn chỉ là ánh xạ của taxonomy (ngày → TIME, số → QUANTITY, người/địa điểm → PERSON/LOCATION). Mỗi ứng viên:
-   - **neo vào diff**: từ bị đổi theo diff phải nằm trong giá trị bị đổi của ứng viên, nếu không thì là nhiễu của bước trích → `same`; độ chồng lấn dùng để xếp hạng;
-   - **loại**: chỗ đổi nằm trong một thực thể của bài → loại của thực thể đó theo các fact của cả bài (PERSON/LOCATION); giá trị ngày → TIME; số → QUANTITY; khoảng thời gian thuộc cả TIME lẫn QUANTITY trong taxonomy nên để LLM chọn; còn lại dùng loại do bước trích gán hoặc để LLM chọn;
-   - **luật quyết định chắc chắn** (không gọi LLM), chỉ khi hai fact cùng chủ thể và cùng quan hệ: thực thể bị thay bằng một thực thể khác của bài, hoặc ngày/số bị thay bằng giá trị không tương thích → `conflict`; fact "bị xóa" nhưng vẫn còn trong section mới → `same`;
-   - còn lại là **mơ hồ** → 1 request/section cho các ứng viên mơ hồ. LLM nhận hunk, định nghĩa nhãn, ứng viên, ngữ cảnh KG và **ghi chú KG** về giá trị cũ và mới (là thực thể loại gì, được nhắc ở những section nào, hay không xuất hiện ở đâu khác trong bài gốc). LLM phán `conflict`/`removed`/`same`; nếu loại đã do KG hoặc giá trị chuẩn hóa xác định thì giữ loại đó.
+   Loại thực thể là `person/location/event/time/quantity/other`, định nghĩa bằng chính taxonomy. Thời gian và số lượng có thêm **giá trị chuẩn hóa** (ngày `YYYY-MM-DD` với phần chưa biết là `X`, khoảng thời gian theo ISO 8601, số dạng thuần; `kgc/values.py`). Mỗi request chỉ đọc một đoạn ngắn:
+   - **KG của bài gốc** (`--context`): `full` lấy mọi đơn vị của `v0` (đoạn văn, infobox, bảng), mỗi đơn vị 1 request, có cache, dùng chung cho v1–v3; `tables` chỉ lấy infobox và bảng; `none` không dựng KG;
+   - **mỗi bên của chỗ sửa**: 1 request cho các câu cũ bị sửa, 1 request cho các câu mới.
+4. **Dựng đồ thị**, gộp theo luật của MiniRAG:
+   - loại của thực thể lấy theo đa số phiếu trên mọi lần nhắc;
+   - các cạnh giữa cùng một cặp thực thể được gộp, giữ mọi mô tả và từ khóa;
+   - mỗi node nối với các chunk (đoạn, section) nhắc đến nó, nên thực thể được nhắc lại ở nhiều section chỉ là **một node**;
+   - tên gọi khác được gộp bằng embedding (`--alias-threshold`), chỉ so các cặp có chung từ hoặc là chữ viết tắt của nhau;
+   - giá trị có kiểu chỉ gộp khi giống hệt nhau.
+5. **So đồ thị** (`kgc/graphdiff.py`) giữa đồ thị câu cũ `G_old` và đồ thị câu mới `G_new`. KG của bài dùng để giải tên và bỏ phiếu loại.
+   - Thực thể của hai bên được **coi là một** khi: cùng node trong KG, hoặc giá trị tương thích (`1968-07-15` ~ `1968-XX-XX`), hoặc là tên gọi khác của nhau.
+   - Chỉ xét thực thể có chữ bị diff đánh dấu là đổi. Phần còn lại là câu không đổi được trích lại.
 
-   `--label llm` (ablation, thiết kế trước): LLM xác minh và gán loại cho mọi ứng viên, KG chỉ làm ngữ cảnh.
-7. **Ngữ cảnh từ KG** cho các ứng viên gửi LLM, bỏ qua các chunk chứa câu bị sửa:
-   - các **section** khác có nhắc đến thực thể của ứng viên (qua cạnh *mentioned_in*);
-   - tối đa `--top-k` (3) **fact** mà chung node thực thể, **hoặc** có giá trị chuẩn hóa tương thích với giá trị bị sửa, **hoặc** có `subject | relation` gần giống (≥ `--sim-threshold`); xếp theo thứ tự đó. Mỗi fact hiện kèm số nơi nhắc, các section và câu gốc.
-8. **Nhãn của section**, xếp hạng theo độ chồng lấn với diff, quyết định chắc chắn đứng trước: `conflict` → `{TYPE}_CONFLICT`, `removed` → `INFO_LOSS`; không có → `NO_CHANGE`. KGC giữ **mọi nhãn** của section (đa nhãn, giống bản chất của WikiSTAR). Sau đó chiếu xuống đoạn như WikiSTAR.
+   | Phép so đồ thị | Điều kiện | Nhãn |
+   |---|---|---|
+   | thay thế (*substitution*) | một thực thể cũ mất, một thực thể mới **cùng loại** thế chỗ (cùng hàng xóm trong đồ thị, hoặc cùng câu bị sửa) | `{TYPE}_CONFLICT` |
+   | xóa (*removal*) | thực thể cũ mất, không có gì thế chỗ, section mới không còn nhắc đến nó | `INFO_LOSS` |
+   | mất trích dẫn | một dấu `[^N]` của bản gốc không còn (taxonomy xếp vào INFO_LOSS) | `INFO_LOSS` |
+   | đổi quan hệ | hai đầu giữ nguyên nhưng quan hệ trong câu bị sửa đổi nghĩa (embedding mô tả + từ khóa < `--relation-threshold`) | `EVENT_CONFLICT` |
+   | thêm mâu thuẫn KG | thực thể mới có quan hệ với một thực thể giữ nguyên, nhưng KG của bài nói quan hệ đó là với một thực thể khác cùng loại | `{TYPE}_CONFLICT` |
 
-**Đa nhãn:** WikiSTAR vốn là bài toán đa nhãn (prompt gốc: *"you may choose one or more tags as needed"*), nên KGC cũng dự đoán đa nhãn và so với WikiSTAR nguyên bản. HKGC gán một nhãn cho mỗi đoạn, nên mỗi nhãn thừa bị tính là false positive cho mọi phương pháp như nhau. (WikiSTAR và diff + LLM vẫn có cờ `--single-label` để tham khảo; KGC không dùng.)
+   Không có phát hiện nào → `NO_CHANGE` (paraphrase).
+6. **Nhãn của section**: giữ mọi nhãn khác nhau (đa nhãn), rồi chiếu xuống đoạn như WikiSTAR.
+
+Tri thức về nhãn chỉ gồm ánh xạ của taxonomy (người → PERSON, địa điểm → LOCATION, ngày → TIME, số → QUANTITY, sự kiện/quan hệ → EVENT). Không có luật riêng cho ngôn ngữ, lĩnh vực hay dataset, và không có ví dụ lấy từ dataset trong prompt.
+
+**Ablation**
+- `--context none`: không có KG của bài, chỉ còn hai đồ thị của chỗ sửa. Đo phần đóng góp của KG.
+- `--label llm`: thiết kế trước đó. Trích cặp fact, rồi 1 request/section để LLM xác minh và gán loại, KG chỉ làm ngữ cảnh. Đo hiệu quả khi để LLM phân loại.
+- Baseline `diff_llm`: diff câu rồi LLM phân loại, không có KG.
 
 ```bash
-python CDC/kgc/run.py --dry-run                  # đếm request từng bước, không gọi API
+python CDC/kgc/run.py --dry-run                  # đếm request, không gọi API
 python CDC/kgc/run.py --limit-docs 2             # chạy thử
 python CDC/kgc/run.py                            # 65 bài, v1 v2 v3, --label kg --context full
-python CDC/kgc/run.py --context none             # ablation: không KG (chỉ còn luật trên giá trị có kiểu)
-python CDC/kgc/run.py --label llm                # ablation: LLM quyết mọi ứng viên, KG chỉ là ngữ cảnh
+python CDC/kgc/run.py --context none             # ablation: không KG của bài
+python CDC/kgc/run.py --label llm                # ablation: LLM phân loại
 python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg_full/metrics.json
 ```
 
-Tuỳ chọn: `--label` (`kg`/`llm`), `--context` (`full`/`tables`/`none`), `--top-k` (3), `--max-candidates` (số ứng viên gửi LLM mỗi section, 12), `--sim-threshold` (0.5), `--alias-threshold` (0.9), `--no-embed` (KG không dùng embedding; bước ghép section vẫn dùng), `--title-threshold`/`--content-threshold`/`--lookback` (của linker, giống WikiSTAR).
+Siêu tham số: `--alias-threshold` (0.9, gộp tên gọi khác), `--relation-threshold` (0.8, quan hệ đổi nghĩa), `--title-threshold`/`--content-threshold`/`--lookback` (của linker, giống WikiSTAR). Chỉ dùng cho `--label llm`: `--top-k`, `--max-candidates`, `--sim-threshold`.
 
-**Số request** trên toàn bộ dữ liệu (v1–v3):
+**Số request** trên toàn bộ dữ liệu (v1–v3), sau khi bỏ prompt trùng:
 
-| Bước | Request |
-|---|---|
-| KG của bài gốc (`--context full`) | 606 |
-| Trích cặp fact | 533 |
-| Xác minh | ≤ 535 (`--label kg`: chỉ các section có ứng viên mơ hồ) |
+| Cấu hình | KG của bài | Trích chỗ sửa | Phân loại bằng LLM | Tổng |
+|---|---|---|---|---|
+| `--context full` | 606 | 976 | 0 | 1.582 |
+| `--context tables` | 62 | 1.015 | 0 | 1.077 |
+| `--context none` | 0 | 1.015 | 0 | 1.015 |
+| WikiSTAR | – | – | 538 | 538 |
 
-`--context tables` hoặc `none` bỏ hẳn dòng đầu.
+KGC tốn nhiều request hơn, nhưng **mỗi request ngắn hơn nhiều**. Đây là điều quyết định với SLM. Độ dài prompt ước lượng từ dry-run (số ký tự / 4; token thật phụ thuộc tokenizer):
 
-Báo cáo in thêm thống kê KG: số node thực thể, node chunk, cạnh *mentioned_in*, số fact trước và sau khi gộp, số thực thể được nhắc ở nhiều section.
+| | trung bình | p50 | p90 | max |
+|---|---|---|---|---|
+| WikiSTAR (cả section cũ + mới) | ~2.550 | ~2.100 | ~4.230 | ~11.700 |
+| KGC (một đoạn hoặc một bên chỗ sửa) | ~1.300 | – | ~2.000 | ~6.200 |
 
-**Đánh giá:** dùng bộ chấm chuẩn giống WikiSTAR. Phần chẩn đoán (`kgc/evaluate.py`) cho biết nhãn gold bị mất ở bước nào:
-- với đoạn contradiction: section của nó có được gửi không, chỗ sửa có nằm trong hunk không, có ứng viên không, có ứng viên chạm chỗ sửa không, LLM có xác nhận không, có đúng loại không;
-- tương tự cho `INFO_LOSS`, và số ứng viên trung bình của section chứa đoạn `PARAPHRASE` (nhiễu đưa vào bước xác minh);
-- với `--label kg`: mỗi luật quyết định bao nhiêu ứng viên (do luật hay do LLM), và bao nhiêu nhãn của luật đó là nhãn gold của section. Đây là số liệu cho thấy phần nào của kết quả do KG quyết định.
+Khi chạy thật, `metrics.json` → `llm_usage.prompt_tokens_per_request` ghi phân bố này theo token của API.
 
-`marked_span_*` chỉ dùng trong phần chẩn đoán, không dùng khi dự đoán.
+**Đánh giá**: dùng bộ chấm chuẩn giống WikiSTAR. Phần chẩn đoán (`kgc/evaluate.py`) in ra:
+- mỗi phép so đồ thị cho ra bao nhiêu phát hiện, bao nhiêu nhãn trong đó là nhãn gold của section, và phân bố nhãn;
+- với đoạn contradiction và INFO_LOSS: section có được gửi không, có phát hiện không, có đúng nhãn không;
+- số đoạn PARAPHRASE mà section không có phát hiện nào.
 
-Kết quả: `predictions.jsonl` (mỗi section có thay đổi: nhãn đã xếp hạng, hunk, ứng viên kèm luật, độ chồng lấn, ghi chú KG, ngữ cảnh KG, phán quyết), `paragraph_predictions.jsonl`, `metrics.json`.
+Báo cáo in thêm thống kê KG: số node thực thể, cạnh quan hệ, liên kết thực thể–chunk, số thực thể được nhắc ở nhiều section.
+
+Kết quả: `predictions.jsonl` (mỗi section: nhãn, hunk, thực thể của hai bên, các phát hiện kèm phép so và câu bị sửa), `paragraph_predictions.jsonl`, `metrics.json`.
+
+## Điểm theo độ dài section (mọi phương pháp)
+
+`common/length_analysis.py` trả lời câu hỏi: **khi section dài ra, phương pháp nào bị giảm điểm?**
+- Độ dài của một đoạn = số từ của section chứa nó trong vk + section cùng tên trong v0, tức đúng lượng văn bản WikiSTAR đưa vào một prompt.
+- Chấm trên các đoạn có văn bản đổi và các đoạn gold là conflict.
+- Chia nhóm theo phân vị (`--bins`, mặc định 4), nên ngưỡng lấy từ dữ liệu chứ không chọn tay.
+
+```bash
+python CDC/common/length_analysis.py \
+    wikistar=CDC/result/wikistar/<model> \
+    diff_llm=CDC/result/diff_llm/<model> \
+    kgc=CDC/result/kgc/<model>/kg_full \
+    --out CDC/result/length_<model>.json
+```
+
+Script in micro-F1 (conflict) và F1 có/không conflict theo từng nhóm độ dài cho mỗi phương pháp, kèm phân bố số token input mỗi request. Chạy cho từng kích thước model để có đường "điểm theo độ dài" cho paper.
 
 ## Đo chi phí LLM (áp dụng cho mọi phương pháp)
 
@@ -249,6 +289,7 @@ Các trường trong `metrics.json` → `llm_usage` (**không tính request embe
 | `reasoning_tokens` | phần reasoning trong `completion_tokens`, nếu API có báo |
 | `total_tokens` | `prompt_tokens + completion_tokens` |
 | `requests_without_usage` | số response API không trả `usage`; khác 0 nghĩa là tổng token bị thiếu |
+| `prompt_tokens_per_request` | phân bố token input của từng request (`mean`, `p50`, `p90`, `p99`, `max`): request có vừa context của SLM không |
 
 Token lấy từ trường `usage` mà API trả về, được lưu kèm trong cache. Vì vậy chạy lại (lấy từ cache) vẫn báo đúng chi phí của phương pháp, còn `api_calls_this_run` cho biết lần đó thực sự tốn bao nhiêu request. Token của từng request cũng có trong `predictions.jsonl` (trường `Usage`).
 

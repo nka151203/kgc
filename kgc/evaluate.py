@@ -102,26 +102,88 @@ def diagnostics(gold: dict, records: list[dict], para_section: dict, para_preds:
     }
     return out
 
+def graph_diagnostics(gold: dict, records: list[dict], para_section: dict, para_preds: dict) -> dict:
+    """--label kg: what each graph operation found, how often its label is a gold
+    label of the section's changed paragraphs, and where gold labels are lost."""
+    def changed(k):
+        return gold[k]["text_old"] != gold[k]["text_new"]
+
+    sec_gold = defaultdict(set)
+    for k, sec_name in para_section.items():
+        if sec_name is not None and changed(k):
+            sec_gold[(k[0], k[1], sec_name)].add(gold[k]["error_type"])
+    rules = defaultdict(lambda: {"findings": 0, "label_in_gold": 0, "labels": Counter()})
+    for r in records:
+        g = sec_gold.get(tuple(r["key"]), set())
+        for f in r["findings"]:
+            x = rules[f["rule"]]
+            x["findings"] += 1
+            x["label_in_gold"] += f["label"] in g
+            x["labels"][f["label"]] += 1
+    rec = {tuple(r["key"]): r for r in records}
+
+    def rec_of(k):
+        sec_name = para_section.get(k)
+        return rec.get((k[0], k[1], sec_name)) if sec_name is not None else None
+
+    out = {"changed_sections": len(records), "with_hunks": sum(1 for r in records if r["hunks"]),
+           "with_findings": sum(1 for r in records if r["findings"]),
+           "rules": {k: {"findings": v["findings"], "label_in_gold": v["label_in_gold"],
+                         "labels": dict(v["labels"])} for k, v in sorted(rules.items())}}
+    for name, labs in (("contradiction", CONTRADICTIONS), ("info_loss", {"INFO_LOSS"})):
+        keys = [k for k, g in gold.items() if g["error_type"] in labs and changed(k)]
+        sent = [k for k in keys if rec_of(k)]
+        out[name] = {"gold": sum(1 for g in gold.values() if g["error_type"] in labs), "text_changed": len(keys),
+                     "section_sent": len(sent), "section_with_findings": sum(bool(rec_of(k)["findings"]) for k in sent),
+                     "label_correct": sum(gold[k]["error_type"] in para_preds.get(k, set()) for k in keys)}
+    keys = [k for k, g in gold.items() if g["error_type"] == "PARAPHRASE" and changed(k)]
+    out["paraphrase"] = {"text_changed": len(keys),
+                         "section_without_findings": sum(1 for k in keys if rec_of(k) and not rec_of(k)["findings"]),
+                         "predicted_paraphrase": sum(para_preds.get(k) == {"PARAPHRASE"} for k in keys)}
+    return out
+
+
 def print_report(report: dict) -> None:
     from common.evaluate import print_standard_report
     from common.llm import print_llm_usage
 
     run = report.get("run", {})
-    print("\n=== KGC (v0 vs vk: WikiSTAR section mapping -> sentence diff -> fact pairs -> KG -> labels) ===")
+    print("\n=== KGC (v0 vs vk: WikiSTAR section mapping -> sentence diff -> KG -> labels) ===")
     for k in ("llm_model", "embedding_model", "versions", "docs", "label", "context",
               "changed_sections", "match_types",
-              "context_requests", "pair_requests", "verify_requests", "context_facts",
+              "context_requests", "pair_requests", "verify_requests", "context_facts", "kg_requests",
+              "edit_requests", "empty_extractions",
               "extraction_parse_failures", "verify_parse_failures", "request_failures"):
         if k in run:
             print(f"  {k}: {run[k]}")
-    if run.get("kg"):
+    if run.get("kg") and run.get("label") != "kg":
         g = run["kg"]
         print(f"  KG: {g['entity_nodes']} entity nodes, {g['chunk_nodes']} chunk nodes, "
               f"{g['mentioned_in_edges']} mentioned_in edges; facts {g['raw_facts']} -> {g['merged_facts']} "
               f"after merging ({g['facts_in_several_chunks']} stated in several chunks); "
               f"{g['entities_in_several_sections']} entities mentioned in several sections")
+    if run.get("label") == "kg" and run.get("kg"):
+        g = run["kg"]
+        print(f"  KG: {g['entity_nodes']} entity nodes, {g['relationship_edges']} relationship edges, "
+              f"{g['chunk_links']} entity-chunk links, {g['entities_in_several_sections']} entities in several sections")
     print_standard_report(report)
     d = report["diagnostics"]
+    if "rules" in d:                      # --label kg: graph diff
+        print("\n--- KGC graph diff (no LLM classification) ---")
+        print(f"  changed sections: {d['changed_sections']}, with hunks: {d['with_hunks']}, "
+              f"with findings: {d['with_findings']}")
+        for rule, x in d["rules"].items():
+            labs = ", ".join(f"{k}={v}" for k, v in sorted(x["labels"].items()))
+            print(f"    {rule:13s} findings={x['findings']:4d}  label in gold {x['label_in_gold']}/{x['findings']}  ({labs})")
+        for name in ("contradiction", "info_loss"):
+            x = d[name]
+            print(f"  {name}: gold={x['gold']} text_changed={x['text_changed']} section_sent={x['section_sent']} "
+                  f"with_findings={x['section_with_findings']} label_correct={x['label_correct']}")
+        p = d["paraphrase"]
+        print(f"  paraphrase: text_changed={p['text_changed']} section_without_findings={p['section_without_findings']} "
+              f"predicted_paraphrase={p['predicted_paraphrase']}")
+        print_llm_usage(report.get("llm_usage"))
+        return
     c, l, p = d["contradiction"], d["info_loss"], d["paraphrase"]
     print("\n--- KGC diagnostics (where gold labels are lost) ---")
     print(f"  changed sections: {d['changed_sections']}, with hunks: {d['with_hunks']}, "

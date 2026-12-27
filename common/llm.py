@@ -117,6 +117,7 @@ class LLMUsage:
         self.completion_tokens = 0
         self.reasoning_tokens = 0
         self.requests_without_usage = 0
+        self.prompt_tokens_each: list[int] = []      # input length of every request (SLM context budget)
 
     def add(self, usage: dict | None, cached: bool) -> None:
         with self._lock:
@@ -129,6 +130,7 @@ class LLMUsage:
                 self.requests_without_usage += 1
             else:
                 self.prompt_tokens += usage["prompt_tokens"]
+                self.prompt_tokens_each.append(usage["prompt_tokens"])
                 self.completion_tokens += usage["completion_tokens"]
                 self.reasoning_tokens += usage.get("reasoning_tokens", 0)
 
@@ -147,7 +149,16 @@ class LLMUsage:
             "reasoning_tokens": self.reasoning_tokens,
             "total_tokens": self.prompt_tokens + self.completion_tokens,
             "requests_without_usage": self.requests_without_usage,
+            "prompt_tokens_per_request": _distribution(self.prompt_tokens_each),
         }
+
+
+def _distribution(xs: list[int]) -> dict | None:
+    if not xs:
+        return None
+    ys = sorted(xs)
+    q = lambda f: ys[min(len(ys) - 1, int(f * len(ys)))]
+    return {"mean": round(sum(ys) / len(ys), 1), "p50": q(0.5), "p90": q(0.9), "p99": q(0.99), "max": ys[-1]}
 
 
 def print_llm_usage(usage: dict | None) -> None:
@@ -159,6 +170,10 @@ def print_llm_usage(usage: dict | None) -> None:
           f"cache_hits={usage['cache_hits']}, failed={usage['failed_requests']})")
     print(f"  input_tokens={usage['prompt_tokens']:,}  output_tokens={usage['completion_tokens']:,}  "
           f"(reasoning={usage['reasoning_tokens']:,})  total_tokens={usage['total_tokens']:,}")
+    d = usage.get("prompt_tokens_per_request")
+    if d:
+        print(f"  input tokens per request: mean={d['mean']:,} p50={d['p50']:,} p90={d['p90']:,} "
+              f"p99={d['p99']:,} max={d['max']:,}")
     if usage.get("requests_without_usage"):
         print(f"  [warn] {usage['requests_without_usage']} responses had no usage block: token totals are incomplete")
 
