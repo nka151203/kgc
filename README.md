@@ -11,7 +11,8 @@ CDC/
 │   ├── llm.py                # client LLM/embedding dùng chung + đếm request/token
 │   ├── evaluate.py           # chấm điểm chuẩn theo annotation HKGC (mọi phương pháp)
 │   ├── parse.py              # chia đoạn đúng như HKGC (+ bảng, infobox)
-│   ├── paragraphs.py         # cặp đoạn (v0, vk) cho các phương pháp mức đoạn
+│   ├── sections.py           # ghép section của WikiSTAR (fetch + linker) + chiếu nhãn xuống đoạn
+│   ├── data.py               # đọc annotation, các đơn vị của bài gốc
 │   ├── diff.py               # diff mức câu: hunk + từ bị đổi (diff+LLM và KGC dùng chung)
 │   ├── labels.py             # định nghĩa nhãn gửi LLM (lấy từ taxonomy của WikiSTAR + PARAPHRASE)
 │   └── llm_json.py           # đọc JSON từ output LLM
@@ -103,7 +104,7 @@ Báo cáo gồm phần **chấm chuẩn theo annotation HKGC** (mục *Chấm đ
 
 ### Cách WikiSTAR được chấm
 
-WikiSTAR gán nhãn cho cả section, còn HKGC gán nhãn từng đoạn văn. Nhãn của section được chiếu xuống các đoạn văn của nó (`project_to_paragraphs` trong `run.py`):
+WikiSTAR gán nhãn cho cả section, còn HKGC gán nhãn từng đoạn văn. Nhãn của section được chiếu xuống các đoạn văn của nó (`project_to_paragraphs` trong `common/sections.py`, dùng chung cho mọi phương pháp):
 
 | Đoạn văn | Dự đoán |
 |---|---|
@@ -122,14 +123,25 @@ Bài toán training-free nên **toàn bộ 65 bài đều dùng để đánh gi�
 
 HKGC có 13 dòng gán nhãn conflict nhưng `text_old == text_new` (12 dòng thuộc v1–v3). Các dòng này **được giữ nguyên trong gold** như annotation; số lượng được báo trong `metrics.json` → `data_notes`.
 
+## Ghép section (dùng chung cho mọi phương pháp)
+
+Cả ba phương pháp (WikiSTAR, diff + LLM, KGC) xử lý **cùng các cặp section**, do cùng một đoạn code tạo ra: `common/sections.py`, bản port bước *fetch* và `FlexibleRevisionLinker` của WikiSTAR.
+
+- **Fetch:** tách v0 và vk thành section theo heading. Chỉ giữ section của vk có nội dung khác v0, hoặc có tên mới.
+- **Linking:** với mỗi section của vk, tìm section trước đó theo tên (Levenshtein ≥ 0.8) **hoặc** nội dung (cosine embedding ≥ 0.99). Bước này **không dùng LLM**; nó chỉ cần model embedding (`EMBEDDING_*`), và lượt gọi embedding không tính vào chi phí LLM. Trên HKGC, 538/538 section được ghép theo tên.
+- Section không tìm được section trước → `NO_CHANGE`. WikiSTAR cũng chỉ có thể ra nhãn này, vì taxonomy cho section mới là rỗng.
+- **Chiếu nhãn xuống đoạn** (`project_to_paragraphs`, giống nhau cho cả ba): đoạn không đổi → `NONE`; đoạn có đổi → nhãn conflict của section, hoặc `PARAPHRASE` nếu section là `NO_CHANGE`.
+
+Vì cùng bước ghép và cùng cách chiếu nhãn, **trần điểm khi LLM đúng hoàn toàn ở mức section là như nhau** cho cả ba phương pháp (micro-F1 conflict 0.973, xem *Cách WikiSTAR được chấm*). Muốn cải thiện bước ghép thì sửa `common/sections.py`, cả ba phương pháp sẽ đổi theo.
+
 ## Baseline đối chứng: diff + LLM (không KG)
 
-`baseline/diff_llm/run.py` là bản đối chứng cho KGC: cùng đầu vào, cùng hunk diff, cùng định nghĩa nhãn, nhưng **không có fact và KG**. Khoảng cách giữa hai phương pháp là phần KG đóng góp.
+`baseline/diff_llm/run.py` là bản đối chứng cho KGC: cùng cặp section, cùng hunk diff, cùng định nghĩa nhãn, nhưng **không có fact và KG**. Khoảng cách giữa hai phương pháp là phần mà fact và KG đóng góp.
 
-Cho mỗi đoạn của mỗi cặp `(v0, vk)`:
-1. văn bản không đổi → `NONE`, không gọi LLM;
-2. diff câu (`common/diff.py`); không còn hunk → `PARAPHRASE`;
-3. 1 request: hunk (câu cũ, câu mới, từ bị đổi) và định nghĩa nhãn (`common/labels.py`: các định nghĩa trong taxonomy của WikiSTAR, cộng `PARAPHRASE`), trả về tập nhãn.
+Cho mỗi section có thay đổi của mỗi cặp `(v0, vk)`:
+1. diff câu giữa section cũ và section mới (`common/diff.py`); không còn hunk → `NO_CHANGE`;
+2. 1 request: hunk (câu cũ, câu mới, từ bị đổi) và định nghĩa nhãn (`common/labels.py`: các định nghĩa trong taxonomy của WikiSTAR, cộng `PARAPHRASE`), trả về tập nhãn của section;
+3. chiếu xuống đoạn như WikiSTAR.
 
 ```bash
 python CDC/baseline/diff_llm/run.py --dry-run
@@ -138,32 +150,31 @@ python CDC/baseline/diff_llm/run.py
 python CDC/baseline/diff_llm/run.py --eval-only CDC/result/diff_llm/<model>/metrics.json
 ```
 
-Toàn bộ dữ liệu: 538 request, khoảng 0,75 triệu input token. Kết quả: `CDC/result/diff_llm/<model>/` (`predictions.jsonl`, `metrics.json`, `llm_cache.jsonl`).
-
-**Trần điểm khi LLM đúng hoàn toàn** (kiểm tra bằng LLM giả, micro-F1 conflict): WikiSTAR 0.973, diff + LLM 0.958, KGC 0.952. Phần thiếu chủ yếu là 12 dòng có nhãn nhưng văn bản không đổi, và vài đoạn mà chỗ sửa không hiện ra trong diff.
+Toàn bộ dữ liệu: 538 section có thay đổi, 535 request (3 section không còn hunk). Kết quả: `CDC/result/diff_llm/<model>/` (`predictions.jsonl` theo section, `paragraph_predictions.jsonl`, `metrics.json`, `llm_cache.jsonl`).
 
 ## KGC: phát hiện xung đột bằng KG của fact
 
-`kgc/run.py` nhận cùng đầu vào với WikiSTAR (`v0` và `vk`), dự đoán cùng 8 nhãn HKGC cho từng đoạn, và được chấm bằng cùng bộ chấm. Kết quả và cache LLM ghi vào `CDC/result/kgc/<model>/`.
+`kgc/run.py` nhận cùng đầu vào với WikiSTAR (`v0` và `vk`), dùng cùng bước ghép section, dự đoán cùng nhãn và được chấm bằng cùng bộ chấm. Kết quả và cache LLM ghi vào `CDC/result/kgc/<model>/`.
 
 **Pipeline** (`kgc/run.py`, `kgc/compare.py`), cho mỗi cặp `(v0, vk)`:
 
-1. **Diff câu** (`common/diff.py`): đoạn có văn bản giống hệt `v0` → `NONE`, không gọi LLM (cùng tiêu chí WikiSTAR dùng để bỏ qua section không đổi). Đoạn có đổi được diff theo câu: các *hunk* (câu cũ, câu mới) kèm danh sách từ bị đổi. Hunk giống hệt baseline diff + LLM. Đoạn không còn hunk nào (chỉ đổi khoảng trắng, dấu câu) → `PARAPHRASE`.
-2. **KG của bài gốc** (`--context`):
+1. **Ghép section** (`common/sections.py`, mục trên): các section có thay đổi của vk, mỗi section kèm section trước đó.
+2. **Diff câu** (`common/diff.py`): các *hunk* (câu cũ, câu mới) kèm danh sách từ bị đổi, giống hệt baseline diff + LLM. Không còn hunk → `NO_CHANGE`.
+3. **KG của bài gốc** (`--context`):
    - `full` (mặc định): trích fact từ mọi đơn vị của `v0` (đoạn văn, infobox, bảng), mỗi đơn vị 1 request, có cache;
    - `tables`: chỉ fact của infobox và bảng, đổi bằng luật, không tốn request;
    - `none`: không có ngữ cảnh.
-3. **Trích cặp fact:** mỗi đoạn có thay đổi tốn 1 request. LLM đọc các hunk và trả về các cặp `(fact cũ, fact mới)` về cùng một chi tiết, nên hai fact của một cặp thẳng hàng ngay từ đầu.
-4. **So mọi trường** của cặp: `subject`, `relation`, `object`, `time`, so ở mức từ (`"1"` khác `"12"`; `"tháng 7"` và `"15 tháng 7"` coi là giống, vì chỉ cụ thể hơn).
+4. **Trích cặp fact:** mỗi section tốn 1 request. LLM đọc các hunk và trả về các cặp `(fact cũ, fact mới)` về cùng một chi tiết, nên hai fact của một cặp thẳng hàng ngay từ đầu.
+5. **So mọi trường** của cặp: `subject`, `relation`, `object`, `time`, so ở mức từ (`"1"` khác `"12"`; `"tháng 7"` và `"15 tháng 7"` coi là giống, vì chỉ cụ thể hơn).
    - có trường khác → ứng viên *change*;
    - chỉ có fact cũ → *removal*; chỉ có fact mới → *addition*;
-   - đoạn không có ứng viên → `PARAPHRASE`, không gọi LLM.
-5. **Ngữ cảnh từ KG:** với mỗi ứng viên, lấy tối đa `--top-k` (3) fact ở chỗ khác trong bài (trừ chính đoạn đó) mà
+   - không có ứng viên → `NO_CHANGE`, không gọi LLM.
+6. **Ngữ cảnh từ KG:** với mỗi ứng viên, lấy tối đa `--top-k` (3) fact ở chỗ khác trong bài (trừ các đơn vị chứa câu bị sửa) mà
    - chung node thực thể (sau khi gộp alias), **hoặc**
    - chứa giá trị bị sửa, cũ hoặc mới, kể cả cụm từ bị đổi (`"15 tháng 7"`), **hoặc**
    - có `subject | relation` gần giống.
-6. **Xác minh:** mỗi đoạn có ứng viên tốn 1 request. LLM nhận các hunk, định nghĩa nhãn, các ứng viên và ngữ cảnh KG của từng ứng viên, rồi trả về `conflict` (kèm loại), `removed` hoặc `same`. Nếu LLM không nêu loại thì dùng loại do bước 3 gán; nếu vẫn không có loại thì bỏ, không gán mặc định.
-7. **Nhãn:** có `conflict` → `{TYPE}_CONFLICT`; nếu không, có `removed` → `INFO_LOSS`; còn lại → `PARAPHRASE`.
+7. **Xác minh:** mỗi section có ứng viên tốn 1 request. LLM nhận các hunk, định nghĩa nhãn, các ứng viên và ngữ cảnh KG của từng ứng viên, rồi trả về `conflict` (kèm loại), `removed` hoặc `same`. Nếu LLM không nêu loại thì dùng loại do bước 4 gán; nếu vẫn không có loại thì bỏ, không gán mặc định.
+8. **Nhãn:** có `conflict` → `{TYPE}_CONFLICT`; nếu không, có `removed` → `INFO_LOSS`; còn lại → `NO_CHANGE`. Sau đó chiếu xuống đoạn như WikiSTAR.
 
 ```bash
 python CDC/kgc/run.py --dry-run                  # đếm request từng bước, không gọi API
@@ -173,25 +184,25 @@ python CDC/kgc/run.py --context none             # ablation: không có ngữ c�
 python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/metrics.json
 ```
 
-Tuỳ chọn: `--context` (`full`/`tables`/`none`), `--top-k` (3), `--max-candidates` (số ứng viên gửi LLM mỗi đoạn, 12), `--sim-threshold` (0.5), `--alias-threshold` (0.9), `--no-embed`.
+Tuỳ chọn: `--context` (`full`/`tables`/`none`), `--top-k` (3), `--max-candidates` (số ứng viên gửi LLM mỗi section, 12), `--sim-threshold` (0.5), `--alias-threshold` (0.9), `--no-embed` (KG không dùng embedding; bước ghép section vẫn dùng), `--title-threshold`/`--content-threshold`/`--lookback` (của linker, giống WikiSTAR).
 
-**Số request** trên toàn bộ dữ liệu (v1–v3), input token ước lượng theo số ký tự:
+**Số request** trên toàn bộ dữ liệu (v1–v3):
 
-| Bước | Request | Input token |
-|---|---|---|
-| KG của bài gốc (`--context full`) | 606 | ~0,71 triệu |
-| Trích cặp fact | 536 | ~0,72 triệu |
-| Xác minh | ≤ 538 | ~1,2 triệu |
+| Bước | Request |
+|---|---|
+| KG của bài gốc (`--context full`) | 606 |
+| Trích cặp fact | 533 |
+| Xác minh | ≤ 535 |
 
 `--context tables` hoặc `none` bỏ hẳn dòng đầu.
 
-**Đánh giá:** dùng bộ chấm chuẩn giống WikiSTAR. Phần chẩn đoán (`diagnostics_a`) cho biết nhãn gold bị mất ở bước nào:
-- với đoạn contradiction: chỗ sửa có nằm trong hunk không, có ứng viên không, có ứng viên chạm chỗ sửa không, LLM có xác nhận không, có đúng loại không;
-- tương tự cho `INFO_LOSS`, và số ứng viên trung bình của đoạn `PARAPHRASE` (nhiễu đưa vào bước xác minh).
+**Đánh giá:** dùng bộ chấm chuẩn giống WikiSTAR. Phần chẩn đoán (`kgc/evaluate.py`) cho biết nhãn gold bị mất ở bước nào:
+- với đoạn contradiction: section của nó có được gửi không, chỗ sửa có nằm trong hunk không, có ứng viên không, có ứng viên chạm chỗ sửa không, LLM có xác nhận không, có đúng loại không;
+- tương tự cho `INFO_LOSS`, và số ứng viên trung bình của section chứa đoạn `PARAPHRASE` (nhiễu đưa vào bước xác minh).
 
 `marked_span_*` chỉ dùng trong phần chẩn đoán, không dùng khi dự đoán.
 
-Kết quả: `predictions.jsonl` (mỗi đoạn có thay đổi: nhãn, hunk, ứng viên, ngữ cảnh KG, phán quyết), `metrics.json`.
+Kết quả: `predictions.jsonl` (mỗi section có thay đổi: nhãn, hunk, ứng viên, ngữ cảnh KG, phán quyết), `paragraph_predictions.jsonl`, `metrics.json`.
 
 ## Đo chi phí LLM (áp dụng cho mọi phương pháp)
 

@@ -110,7 +110,7 @@ class ContextKG:
                 best, best_sim = n, sim
         return self.kg.alias[best] if best else None
 
-    def related(self, query: dict, ftype: str, exclude_loc: str, top_k: int = 3,
+    def related(self, query: dict, ftype: str, exclude_locs: set, top_k: int = 3,
                 sim_threshold: float = 0.5, values: tuple = ()) -> list[dict]:
         """Facts elsewhere in the article about the same thing as ``query``, or
         stating one of ``values`` (the edited values, old and new)."""
@@ -127,7 +127,7 @@ class ContextKG:
         qtok = tokens(query["subject"] + " " + query["relation"])
         scored = []
         for g in self.kg.facts:
-            if g["loc"] == exclude_loc:
+            if g["loc"] in exclude_locs:
                 continue
             sim = (_dot(qvec, self.kg.key_vec[g["id"]]) if qvec is not None and g["id"] in self.kg.key_vec
                    else jaccard(qtok, tokens(g["subject"] + " " + g["relation"])))

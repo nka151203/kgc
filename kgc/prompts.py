@@ -29,7 +29,7 @@ Unit:
 
 # ---- the edit: fact pairs from the sentence diff (common/diff.py), then verification ----
 
-PAIR_EXTRACT_PROMPT = """You compare two revisions of one paragraph of the Wikipedia article "{title}" (section "{section}"). Only the sentences that differ are shown, with the words that changed.
+PAIR_EXTRACT_PROMPT = """You compare two revisions of one section of the Wikipedia article "{title}" (section "{section}"). Only the sentences that differ are shown, with the words that changed.
 
 List the factual claims that the change touches, as aligned pairs: the claim in the ORIGINAL text and the claim about the same detail in the REVISED text.
 
@@ -47,7 +47,7 @@ Rules:
 {hunks}
 """
 
-VERIFY_PROMPT = """An editor revised one paragraph of the Wikipedia article "{title}" (section "{section}"). The changed sentences are shown first (ORIGINAL vs REVISED). Then come the claims that differ between the two texts, each with related facts that the article's knowledge graph holds elsewhere in the article (other paragraphs, infobox and tables of the original revision).
+VERIFY_PROMPT = """An editor revised one section of the Wikipedia article "{title}" (section "{section}"). The changed sentences are shown first (ORIGINAL vs REVISED). Then come the claims that differ between the two texts, each with related facts that the article's knowledge graph holds elsewhere in the article (other parts, infobox and tables of the original revision).
 
 Labels:
 {definitions}
