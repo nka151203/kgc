@@ -3,16 +3,20 @@ KGC: conflict detection between revisions with a knowledge graph of facts.
 
 Setting A (default, same input as the WikiSTAR baseline: v0 and vk; can output
 all 8 HKGC labels). Per (doc, vk):
-  1. diff     : paragraphs whose text is unchanged -> NONE (no LLM)
-  2. extract  : one LLM call per changed paragraph side (old text, new text)
-                -> facts; old texts recur across versions and hit the cache
-  3. KG       : old+new facts of the paragraph in one DocKG (aliases merged),
-                old facts aligned one-to-one with new facts (kgc/compare.py)
-  4. compare  : value differs -> change candidate; old fact lost -> removal
-                candidate; no candidate -> PARAPHRASE (no LLM)
-  5. verify   : one LLM call per paragraph with candidates: same / changed
-                (+ type) / removed
-  6. predict  : changed -> {TYPE}_CONFLICT; else removed -> INFO_LOSS;
+  1. diff     : unchanged paragraph -> NONE (no LLM); otherwise the sentence
+                diff (common/diff.py, the same hunks the diff+LLM baseline gets)
+  2. context  : KG of the original article: facts of every v0 unit (paragraphs,
+                infobox, tables; --context full, LLM, cached and shared with
+                setting B) or of its tables only (--context tables, rules)
+  3. pairs    : one LLM call per changed paragraph extracts aligned
+                (old fact, new fact) pairs from the hunks
+  4. compare  : every field compared (subject, relation, object, time) ->
+                change / removal / addition candidates; none -> PARAPHRASE
+  5. verify   : one LLM call per paragraph with candidates: the hunks, the
+                label definitions, the candidates and, for each, the related
+                facts the KG holds elsewhere in the article -> conflict (+ type)
+                / removed / same
+  6. predict  : conflict -> {TYPE}_CONFLICT; else removed -> INFO_LOSS;
                 else PARAPHRASE
 
 Setting B (--setting B): detect contradictions *inside* a synthetic revision
@@ -62,12 +66,15 @@ sys.path.insert(0, str(CDC_DIR))
 
 from common.llm import ChatLLM, Embedder, embedding_configured, llm_configured, load_env  # noqa: E402
 from common.evaluate import evaluate, gold_units  # noqa: E402
-from kgc.compare import compare_paragraph, embed_strings  # noqa: E402
+from common.diff import hunks, render_hunks  # noqa: E402
+from common.paragraphs import paragraph_pairs, v0_units  # noqa: E402
+from kgc.compare import ContextKG, candidates, edited_values, embed_strings_for_pairs, parse_pairs, table_facts  # noqa: E402
 from kgc.evaluate import diagnostics, diagnostics_a, print_report  # noqa: E402
 from kgc.extract import build_extract_prompt, parse_facts  # noqa: E402
-from kgc.graph import DocKG, norm  # noqa: E402
-from kgc.parse import extraction_units, parse_blocks  # noqa: E402
-from kgc.verify import build_compare_prompt, build_verify_prompt, parse_compare, parse_verdicts  # noqa: E402
+from kgc.graph import DocKG  # noqa: E402
+from common.parse import extraction_units, parse_blocks  # noqa: E402
+from kgc.prompts import PAIR_EXTRACT_PROMPT  # noqa: E402
+from kgc.verify import build_verify_a_prompt, build_verify_prompt, parse_verdicts, parse_verify_a  # noqa: E402
 
 
 def load_jsonl(path: Path) -> list[dict]:
@@ -106,79 +113,120 @@ def run_pool(fn, jobs: list, workers: int, label: str) -> list:
 
 
 def run_a(args, annotations, doc_keys, titles, use_embed, base_dir, out_dir):
-    """Setting A: v0 vs vk, fact-level comparison of each changed paragraph."""
-    # ---- 1. paragraphs and diff (exact text, the same criterion as WikiSTAR's fetch) ----
-    para_new = defaultdict(dict)
-    for r in annotations:
-        para_new[(r["doc_key"], r["rev_new_id"])][r["paragraph_idx"]] = r["text_new"]
-    paragraphs = []          # every eligible paragraph of every (doc, vk)
-    for d in doc_keys:
-        v0_blocks = parse_blocks((args.data / "revisions" / d / "v0_original.md").read_text(encoding="utf-8"))
-        v0_units = [u for u in extraction_units(v0_blocks) if u["kind"] == "paragraph"]
-        for v in args.versions:
-            new_texts = para_new[(d, v)]
-            for u in v0_units:
-                new = new_texts.get(u["para_idx"], u["text"]).strip()
-                paragraphs.append({"key": (d, v, u["para_idx"]), "section": u["section"],
-                                   "old": u, "new": dict(u, text=new), "changed": new != u["text"]})
-    changed = [p for p in paragraphs if p["changed"]]
-
-    # ---- 2. extraction jobs: old and new side of each changed paragraph ----
-    jobs, job_index = [], {}
+    """Setting A: v0 vs vk. Sentence diff -> fact pairs -> KG context -> verification."""
+    # ---- 1. paragraph pairs + sentence diff (same as the diff+LLM baseline) ----
+    paras = paragraph_pairs(args.data, annotations, doc_keys, args.versions)
+    changed = [p for p in paras if p["changed"]]
     for p in changed:
-        title = titles[p["key"][0]]
-        for side in ("old", "new"):
-            prompt = build_extract_prompt(title, p[side])
-            if prompt not in job_index:
-                job_index[prompt] = len(jobs)
-                jobs.append((p[side], prompt))
-            p[f"{side}_job"] = job_index[prompt]
-    print(f"[prep] {len(paragraphs)} paragraphs, {len(changed)} changed (unchanged -> NONE, no LLM); "
-          f"{len(jobs)} distinct extraction requests")
+        p["hunks"] = hunks(p["old"], p["new"])
+        p["hunks_text"] = render_hunks(p["hunks"])
+    with_hunks = [p for p in changed if p["hunks"]]
+
+    # ---- 2. requests: KG of the original article (context) + fact pairs of each edit ----
+    ctx_units = {d: (v0_units(args.data, d) if args.context != "none" else []) for d in doc_keys}
+    ctx_jobs = []
+    if args.context == "full":
+        seen = set()
+        for d, us in ctx_units.items():
+            for u in us:
+                prompt = build_extract_prompt(titles[d], u)
+                if prompt not in seen:
+                    seen.add(prompt)
+                    ctx_jobs.append((d, u, prompt))
+    pair_jobs = {}
+    for p in with_hunks:
+        prompt = PAIR_EXTRACT_PROMPT.format(title=titles[p["key"][0]], section=p["section"], hunks=p["hunks_text"])
+        p["pair_prompt"] = prompt
+        pair_jobs.setdefault(prompt, None)
+    print(f"[prep] {len(paras)} paragraphs, {len(changed)} changed (unchanged -> NONE, no LLM), "
+          f"{len(with_hunks)} with hunks; context={args.context}: {len(ctx_jobs)} context extraction requests; "
+          f"{len(pair_jobs)} pair extraction requests")
     if args.dry_run:
-        with (out_dir / "extract_prompts.jsonl").open("w", encoding="utf-8") as f:
-            for u, prompt in jobs:
-                f.write(json.dumps({"loc": u["loc"], "prompt": prompt}, ensure_ascii=False) + "\n")
-        print(f"[dry-run] extraction requests: {len(jobs)}; verification requests: at most {len(changed)} "
-              f"(one per changed paragraph with candidates). Prompts: {out_dir / 'extract_prompts.jsonl'}")
+        with (out_dir / "prompts.jsonl").open("w", encoding="utf-8") as f:
+            for d, u, prompt in ctx_jobs:
+                f.write(json.dumps({"step": "context", "doc_key": d, "loc": u["loc"], "prompt": prompt},
+                                   ensure_ascii=False) + "\n")
+            for p in with_hunks:
+                d, v, i = p["key"]
+                f.write(json.dumps({"step": "pairs", "doc_key": d, "version": v, "paragraph_idx": i,
+                                    "prompt": p["pair_prompt"]}, ensure_ascii=False) + "\n")
+        print(f"[dry-run] context: {len(ctx_jobs)}, pairs: {len(pair_jobs)}, verification: at most "
+              f"{len(with_hunks)} requests. Prompts: {out_dir / 'prompts.jsonl'}")
         return
 
     llm = ChatLLM(base_dir / "llm_cache.jsonl")
     embed_fn = CachedEmbedder(Embedder()) if use_embed else None
-    raw = run_pool(lambda job: llm.complete(job[1]), jobs, args.workers, "extract")
-    facts_of, n_request_fail, n_extract_fail = [], 0, 0
-    for (u, _), res in zip(jobs, raw):
+    n_request_fail = n_extract_fail = 0
+
+    # ---- 3. context KG per document ----
+    ctx_facts = defaultdict(list)
+    if args.context == "full":
+        raw = run_pool(lambda job: llm.complete(job[2]), ctx_jobs, args.workers, "context")
+        for (d, u, _), res in zip(ctx_jobs, raw):
+            if isinstance(res, Exception):
+                n_request_fail += 1
+                continue
+            facts = parse_facts(res[0], u)
+            if facts is None:
+                n_extract_fail += 1
+                continue
+            ctx_facts[d].extend(facts)
+    elif args.context == "tables":
+        for d, us in ctx_units.items():
+            for u in us:
+                if u["kind"] != "paragraph":
+                    ctx_facts[d].extend(table_facts(titles[d], u))
+    ctx_kg = {d: ContextKG(ctx_facts[d], embed_fn, args.alias_threshold) for d in doc_keys} \
+        if args.context != "none" else {}
+
+    # ---- 4. fact pairs of each edit -> candidates (every field compared) ----
+    prompts = list(pair_jobs)
+    raw = run_pool(lambda prompt: llm.complete(prompt), prompts, args.workers, "pairs")
+    for prompt, res in zip(prompts, raw):
+        pair_jobs[prompt] = res
+    for p in with_hunks:
+        res = pair_jobs[p["pair_prompt"]]
+        pairs = None
         if isinstance(res, Exception):
             n_request_fail += 1
-            facts_of.append([])
-            continue
-        facts = parse_facts(res[0], u)
-        if facts is None:
-            n_extract_fail += 1
-        facts_of.append(facts or [])
-
-    # ---- 3-4. KG per changed paragraph: align old/new facts, find candidates ----
+        else:
+            pairs = parse_pairs(res[0])
+            if pairs is None:
+                n_extract_fail += 1
+        p["extract_failed"] = pairs is None
+        p["candidates"] = candidates(pairs or [], args.max_candidates)
     if embed_fn is not None:   # warm the cache in large batches
-        embed_fn([s for fs in facts_of for s in embed_strings(fs)])
-    verify_jobs = []
-    for p in changed:
-        facts, cands = compare_paragraph(facts_of[p["old_job"]], facts_of[p["new_job"]],
-                                         p["old"]["text"], p["new"]["text"], embed_fn,
-                                         args.alias_threshold, args.align_threshold, args.max_candidates)
-        p["facts"], p["candidates"] = facts, cands
-        if cands:
-            verify_jobs.append((p, build_compare_prompt(titles[p["key"][0]], p["section"], facts, cands,
-                                                        p["new"]["text"])))
-    print(f"[kg] {len(verify_jobs)} of {len(changed)} changed paragraphs have candidates -> verification")
+        embed_fn([s for p in with_hunks for s in embed_strings_for_pairs(p["candidates"])])
 
-    # ---- 5. verification ----
+    # ---- 5. KG context for each candidate + verification ----
+    verify_jobs = []
+    for p in with_hunks:
+        if not p["candidates"]:
+            continue
+        d, _, i = p["key"]
+        context = []
+        for c in p["candidates"]:
+            found, seen = [], set()
+            if d in ctx_kg:
+                for side in ("old", "new"):
+                    if c[side]:
+                        for g in ctx_kg[d].related(c[side], c["type"], f"p{i}", args.top_k, args.sim_threshold,
+                                                   edited_values(c)):
+                            if g["id"] not in seen:
+                                seen.add(g["id"])
+                                found.append(g)
+            c["context"] = found[:args.top_k]
+            context.append(c["context"])
+        verify_jobs.append((p, build_verify_a_prompt(titles[d], p["section"], p["hunks_text"], p["candidates"],
+                                                     context)))
+    print(f"[kg] {len(verify_jobs)} of {len(changed)} changed paragraphs have candidates -> verification")
     raw = run_pool(lambda job: llm.complete(job[1]), verify_jobs, args.workers, "verify")
     n_verify_fail = 0
     for (p, _), res in zip(verify_jobs, raw):
         if isinstance(res, Exception):
             n_request_fail += 1
             continue
-        verdicts = parse_compare(res[0], len(p["candidates"]))
+        verdicts = parse_verify_a(res[0], p["candidates"])
         if verdicts is None:
             n_verify_fail += 1
             continue
@@ -188,33 +236,31 @@ def run_a(args, annotations, doc_keys, titles, use_embed, base_dir, out_dir):
     # ---- 6. paragraph predictions ----
     preds, records = {}, []
     with (out_dir / "predictions.jsonl").open("w", encoding="utf-8") as f:
-        for p in paragraphs:
+        for p in paras:
             if not p["changed"]:
                 preds[p["key"]] = {"NONE"}
                 continue
-            cands = p["candidates"]
-            types = {f"{c['type']}_CONFLICT" for c in cands if c.get("status") == "changed" and c.get("type")}
+            cands = p.get("candidates", [])
+            types = {f"{c['type']}_CONFLICT" for c in cands if c.get("verdict") == "conflict" and c.get("type")}
             if types:
                 labs = types
-            elif any(c.get("status") == "removed" for c in cands):
+            elif any(c.get("verdict") == "removed" for c in cands):
                 labs = {"INFO_LOSS"}
             else:
                 labs = {"PARAPHRASE"}
             preds[p["key"]] = labs
-            facts = p["facts"]
-            rec = {"key": p["key"], "pred": sorted(labs),
-                   "new_objects": [norm(x["object"]) for x in facts if x["side"] == "new"],
-                   "candidates": [{"kind": c["kind"], "status": c.get("status"), "type": c.get("type"),
-                                   "old": {k: facts[c["old"]][k] for k in ("subject", "relation", "object", "type")},
-                                   "new": ({k: facts[c["new"]][k] for k in ("subject", "relation", "object", "type")}
-                                           if c["new"] is not None else None),
-                                   "reason": c.get("reason")} for c in cands]}
+            rec = {"key": p["key"], "pred": sorted(labs), "hunks": p["hunks"],
+                   "extract_failed": p.get("extract_failed", False),
+                   "candidates": [{"kind": c["kind"], "type": c["type"], "fields": c["fields"],
+                                   "old": c["old"], "new": c["new"], "verdict": c.get("verdict"),
+                                   "verdict_type": c.get("type") if c.get("verdict") == "conflict" else None,
+                                   "reason": c.get("reason"), "n_context": len(c.get("context", [])),
+                                   "context": [{k: g[k] for k in ("section", "subject", "relation", "object")}
+                                               for g in c.get("context", [])]} for c in cands]}
             records.append(rec)
             d, v, i = p["key"]
-            f.write(json.dumps({"doc_key": d, "version": v, "paragraph_idx": i, "pred": rec["pred"],
-                                "n_old_facts": sum(x["side"] == "old" for x in facts),
-                                "n_new_facts": sum(x["side"] == "new" for x in facts),
-                                "candidates": rec["candidates"]}, ensure_ascii=False) + "\n")
+            f.write(json.dumps({"doc_key": d, "version": v, "paragraph_idx": i, **{k: rec[k] for k in
+                                ("pred", "hunks", "extract_failed", "candidates")}}, ensure_ascii=False) + "\n")
 
     gold = gold_units(annotations)
     report = evaluate(gold, preds)
@@ -223,11 +269,13 @@ def run_a(args, annotations, doc_keys, titles, use_embed, base_dir, out_dir):
         "setting": "A",
         "llm_model": os.environ.get("LLM_MODEL_NAME"),
         "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME") if use_embed else None,
-        "versions": args.versions, "docs": len(doc_keys), "paragraphs": len(paragraphs),
-        "changed_paragraphs": len(changed), "extraction_requests": len(jobs),
-        "verify_requests": len(verify_jobs), "extraction_parse_failures": n_extract_fail,
-        "verify_parse_failures": n_verify_fail, "request_failures": n_request_fail,
-        "params": {k: getattr(args, k) for k in ("align_threshold", "alias_threshold", "max_candidates", "no_embed")},
+        "versions": args.versions, "docs": len(doc_keys), "context": args.context, "paragraphs": len(paras),
+        "changed_paragraphs": len(changed), "context_requests": len(ctx_jobs), "pair_requests": len(pair_jobs),
+        "verify_requests": len(verify_jobs), "context_facts": sum(len(v) for v in ctx_facts.values()),
+        "extraction_parse_failures": n_extract_fail, "verify_parse_failures": n_verify_fail,
+        "request_failures": n_request_fail,
+        "params": {k: getattr(args, k) for k in ("context", "max_candidates", "top_k", "sim_threshold",
+                                                 "alias_threshold", "no_embed")},
     }
     report["llm_usage"] = llm.usage.to_dict()
     (out_dir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -246,12 +294,14 @@ def main():
     ap.add_argument("--env", type=Path, default=CDC_DIR / ".env")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--limit-docs", type=int, default=None)
-    ap.add_argument("--align-threshold", type=float, default=0.6,
-                    help="A: subject+relation similarity to align an old fact with a new fact")
-    ap.add_argument("--max-candidates", type=int, default=12, help="A: claims sent to the LLM per paragraph")
-    ap.add_argument("--top-k", type=int, default=3, help="B: candidates kept per paragraph fact")
+    ap.add_argument("--context", choices=["full", "tables", "none"], default="full",
+                    help="A: KG context from every unit of v0 (LLM), from its tables only (rules), or none")
+    ap.add_argument("--max-candidates", type=int, default=12, help="A: claims sent to the verifier per paragraph")
+    ap.add_argument("--top-k", type=int, default=3,
+                    help="A: related KG facts shown per claim; B: candidates kept per paragraph fact")
     ap.add_argument("--max-pairs", type=int, default=80, help="candidate pairs per document")
-    ap.add_argument("--sim-threshold", type=float, default=0.5, help="subject+relation similarity for non-linked facts")
+    ap.add_argument("--sim-threshold", type=float, default=0.5,
+                    help="subject+relation similarity for facts not linked in the KG")
     ap.add_argument("--alias-threshold", type=float, default=0.9, help="embedding cosine to merge entity aliases")
     ap.add_argument("--verify-batch", type=int, default=8, help="candidate pairs per verification request")
     ap.add_argument("--no-embed", action="store_true", help="lexical similarity only, no alias merging")

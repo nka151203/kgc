@@ -1,5 +1,5 @@
 """
-Document parsing for KGC.
+Document parsing shared by every method (paragraph units as HKGC defines them).
 
 ``parse_blocks`` reproduces HKGC's ``parse_markdown_paragraphs``
 (HKGC/checkrev/dataset/synthesize_data.ipynb) exactly, so ``para_idx`` matches

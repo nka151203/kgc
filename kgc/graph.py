@@ -38,6 +38,21 @@ def jaccard(a: set, b: set) -> float:
     return len(a & b) / len(a | b) if a and b else 0.0
 
 
+def _contains(seq: list[str], sub: list[str]) -> bool:
+    n = len(sub)
+    return any(seq[i:i + n] == sub for i in range(len(seq) - n + 1))
+
+
+def strings_differ(a: str, b: str) -> bool:
+    """Values differ unless equal after normalization or one is a contiguous
+    *word* sequence of the other (more / less specific). Word level, so that
+    "1" vs "12" or "sư đoàn 1" vs "sư đoàn 12" do differ."""
+    ta, tb = norm(a).split(), norm(b).split()
+    if not ta or not tb or ta == tb:
+        return False
+    return not (_contains(ta, tb) or _contains(tb, ta))
+
+
 def _unit(v) -> list[float]:
     n = math.sqrt(sum(x * x for x in v))
     return [x / n for x in v] if n else []
@@ -114,11 +129,8 @@ class DocKG:
         return jaccard(tokens(f["subject"] + " " + f["relation"]), tokens(g["subject"] + " " + g["relation"]))
 
     @staticmethod
-    def values_differ(f: dict, g: dict) -> bool:
-        a, b = norm(f["object"]), norm(g["object"])
-        if not a or not b or a == b:
-            return False
-        return not (a in b or b in a)           # one more specific than the other: not a conflict
+    def values_differ(f: dict, g: dict, field: str = "object") -> bool:
+        return strings_differ(f.get(field) or "", g.get(field) or "")
 
     def candidate_pairs(self, top_k: int = 3, max_pairs: int = 80, sim_threshold: float = 0.5) -> list[tuple]:
         """Return [(i, j, score, via)] with i a paragraph fact, j another location."""

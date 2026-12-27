@@ -1,7 +1,7 @@
 """Fact extraction: one LLM call per extraction unit (paragraph or table)."""
 from __future__ import annotations
 
-from .llm_json import parse_json_object
+from common.llm_json import parse_json_object
 from .prompts import EXTRACT_PROMPT, FACT_TYPES
 
 

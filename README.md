@@ -9,15 +9,22 @@ CDC/
 │   └── data/                 # bản copy đầy đủ HKGC dataset_synth (65 bài, dùng toàn bộ để eval)
 ├── common/
 │   ├── llm.py                # client LLM/embedding dùng chung + đếm request/token
-│   └── evaluate.py           # chấm điểm chuẩn theo annotation HKGC (mọi phương pháp)
+│   ├── evaluate.py           # chấm điểm chuẩn theo annotation HKGC (mọi phương pháp)
+│   ├── parse.py              # chia đoạn đúng như HKGC (+ bảng, infobox)
+│   ├── paragraphs.py         # cặp đoạn (v0, vk) cho các phương pháp mức đoạn
+│   ├── diff.py               # diff mức câu: hunk + từ bị đổi (diff+LLM và KGC-A dùng chung)
+│   ├── labels.py             # định nghĩa nhãn gửi LLM (lấy từ taxonomy của WikiSTAR + PARAPHRASE)
+│   └── llm_json.py           # đọc JSON từ output LLM
 ├── kgc/                      # phương pháp KG (A: v0 vs vk; B: chỉ vk)
 ├── baseline/
-│   └── wikistar/
-│       ├── run.py            # baseline WikiSTAR
-│       ├── taxonomy/         # taxonomy nhãn HKGC theo định dạng CSV của WikiSTAR
-│       └── wikistar_src/     # prompt + parser copy nguyên văn từ WikiSTAR (MIT)
+│   ├── wikistar/
+│   │   ├── run.py            # baseline WikiSTAR
+│   │   ├── taxonomy/         # taxonomy nhãn HKGC theo định dạng CSV của WikiSTAR
+│   │   └── wikistar_src/     # prompt + parser copy nguyên văn từ WikiSTAR (MIT)
+│   └── diff_llm/
+│       └── run.py            # baseline đối chứng: diff câu + LLM, không KG
 └── result/
-    └── wikistar/<model>/     # kết quả từng lần chạy
+    └── <phương pháp>/<model>/   # kết quả từng lần chạy
 ```
 
 ## Cài đặt
@@ -115,6 +122,26 @@ Bài toán training-free nên **toàn bộ 65 bài đều dùng để đánh gi�
 
 HKGC có 13 dòng gán nhãn conflict nhưng `text_old == text_new` (12 dòng thuộc v1–v3). Các dòng này **được giữ nguyên trong gold** như annotation; số lượng được báo trong `metrics.json` → `data_notes`.
 
+## Baseline đối chứng: diff + LLM (không KG)
+
+`baseline/diff_llm/run.py` là bản đối chứng cho KGC thiết lập A: cùng đầu vào, cùng hunk diff, cùng định nghĩa nhãn, nhưng **không có fact và KG**. Khoảng cách giữa hai phương pháp là phần KG đóng góp.
+
+Cho mỗi đoạn của mỗi cặp `(v0, vk)`:
+1. văn bản không đổi → `NONE`, không gọi LLM;
+2. diff câu (`common/diff.py`); không còn hunk → `PARAPHRASE`;
+3. 1 request: hunk (câu cũ, câu mới, từ bị đổi) và định nghĩa nhãn (`common/labels.py`: các định nghĩa trong taxonomy của WikiSTAR, cộng `PARAPHRASE`), trả về tập nhãn.
+
+```bash
+python CDC/baseline/diff_llm/run.py --dry-run
+python CDC/baseline/diff_llm/run.py --limit-docs 2
+python CDC/baseline/diff_llm/run.py
+python CDC/baseline/diff_llm/run.py --eval-only CDC/result/diff_llm/<model>/metrics.json
+```
+
+Toàn bộ dữ liệu: 538 request, khoảng 0,75 triệu input token. Kết quả: `CDC/result/diff_llm/<model>/` (`predictions.jsonl`, `metrics.json`, `llm_cache.jsonl`).
+
+**Trần điểm khi LLM đúng hoàn toàn** (kiểm tra bằng LLM giả, micro-F1 conflict): WikiSTAR 0.973, diff + LLM 0.958, KGC-A 0.952. Phần thiếu chủ yếu là 12 dòng có nhãn nhưng văn bản không đổi, và vài đoạn mà chỗ sửa không hiện ra trong diff.
+
 ## KGC: phát hiện xung đột bằng KG của fact
 
 `kgc/run.py` có hai thiết lập. **Thiết lập A** (mặc định) nhận cùng đầu vào với WikiSTAR (`v0` và `vk`), dự đoán được cả 8 nhãn HKGC, và là phép so sánh chính với WikiSTAR. **Thiết lập B** chỉ nhìn `vk`, là bài toán khó hơn, không so trực tiếp với WikiSTAR được.
@@ -125,34 +152,50 @@ Kết quả ghi vào `CDC/result/kgc/<model>/setting_<A|B>/`. Cache LLM `CDC/res
 
 **Pipeline** (`kgc/run.py`, `kgc/compare.py`), cho mỗi cặp `(v0, vk)`:
 
-1. **Diff:** đoạn có văn bản giống hệt `v0` → `NONE`, không gọi LLM. Đây cũng là tiêu chí WikiSTAR dùng để bỏ qua section không đổi.
-2. **Trích fact:** mỗi đoạn có thay đổi tốn 2 request, cho bản cũ và bản mới, dùng cùng prompt trích fact với thiết lập B. Bản cũ lặp lại giữa v1, v2, v3 nên được lấy từ cache.
-3. **KG của đoạn:** fact của bản cũ và bản mới nằm chung một `DocKG` (gộp alias bằng embedding). Mỗi fact cũ được ghép 1–1 với fact mới cùng loại, theo độ giống của `subject | relation`, cộng điểm nếu chung node subject (`--align-threshold`, mặc định 0.6).
-4. **Ứng viên:**
-   - cặp đã ghép có giá trị khác nhau → ứng viên *change*, trừ khi cả hai giá trị đều có ở cả hai bản (chỉ đổi chỗ);
-   - fact cũ không ghép được và giá trị không còn trong bản mới → ứng viên *removal*;
-   - đoạn có thay đổi mà không có ứng viên nào → `PARAPHRASE`, không gọi LLM.
-5. **Xác minh:** mỗi đoạn có ứng viên tốn 1 request. LLM nhận các fact ứng viên kèm fact gần nhất ở bản mới và toàn văn đoạn mới, rồi trả về `same`, `changed` (kèm loại) hoặc `removed`. Nếu LLM trả `changed` mà không nêu loại thì gán `EVENT`.
-6. **Nhãn:** có `changed` → `{TYPE}_CONFLICT`; nếu không, có `removed` → `INFO_LOSS`; còn lại → `PARAPHRASE`.
+1. **Diff câu** (`common/diff.py`): đoạn có văn bản giống hệt `v0` → `NONE`, không gọi LLM (cùng tiêu chí WikiSTAR dùng để bỏ qua section không đổi). Đoạn có đổi được diff theo câu: các *hunk* (câu cũ, câu mới) kèm danh sách từ bị đổi. Hunk giống hệt baseline diff + LLM. Đoạn không còn hunk nào (chỉ đổi khoảng trắng, dấu câu) → `PARAPHRASE`.
+2. **KG của bài gốc** (`--context`):
+   - `full` (mặc định): trích fact từ mọi đơn vị của `v0` (đoạn văn, infobox, bảng), dùng cùng prompt và chung cache với thiết lập B;
+   - `tables`: chỉ fact của infobox và bảng, đổi bằng luật, không tốn request;
+   - `none`: không có ngữ cảnh.
+3. **Trích cặp fact:** mỗi đoạn có thay đổi tốn 1 request. LLM đọc các hunk và trả về các cặp `(fact cũ, fact mới)` về cùng một chi tiết, nên hai fact của một cặp thẳng hàng ngay từ đầu.
+4. **So mọi trường** của cặp: `subject`, `relation`, `object`, `time`, so ở mức từ (`"1"` khác `"12"`; `"tháng 7"` và `"15 tháng 7"` coi là giống, vì chỉ cụ thể hơn).
+   - có trường khác → ứng viên *change*;
+   - chỉ có fact cũ → *removal*; chỉ có fact mới → *addition*;
+   - đoạn không có ứng viên → `PARAPHRASE`, không gọi LLM.
+5. **Ngữ cảnh từ KG:** với mỗi ứng viên, lấy tối đa `--top-k` (3) fact ở chỗ khác trong bài (trừ chính đoạn đó) mà
+   - chung node thực thể (sau khi gộp alias), **hoặc**
+   - chứa giá trị bị sửa, cũ hoặc mới, kể cả cụm từ bị đổi (`"15 tháng 7"`), **hoặc**
+   - có `subject | relation` gần giống.
+6. **Xác minh:** mỗi đoạn có ứng viên tốn 1 request. LLM nhận các hunk, định nghĩa nhãn, các ứng viên và ngữ cảnh KG của từng ứng viên, rồi trả về `conflict` (kèm loại), `removed` hoặc `same`. Nếu LLM không nêu loại thì dùng loại do bước 3 gán; nếu vẫn không có loại thì bỏ, không gán mặc định.
+7. **Nhãn:** có `conflict` → `{TYPE}_CONFLICT`; nếu không, có `removed` → `INFO_LOSS`; còn lại → `PARAPHRASE`.
 
 ```bash
-python CDC/kgc/run.py --dry-run            # đếm đoạn thay đổi và số request, không gọi API
-python CDC/kgc/run.py --limit-docs 2       # chạy thử
-python CDC/kgc/run.py                      # 65 bài, v1 v2 v3
+python CDC/kgc/run.py --dry-run                  # đếm request từng bước, không gọi API
+python CDC/kgc/run.py --limit-docs 2             # chạy thử
+python CDC/kgc/run.py                            # 65 bài, v1 v2 v3, --context full
+python CDC/kgc/run.py --context none             # ablation: không có ngữ cảnh KG
 python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/setting_A/metrics.json
 ```
 
-Tuỳ chọn: `--align-threshold` (0.6), `--max-candidates` (số fact gửi LLM mỗi đoạn, 12), `--alias-threshold` (0.9), `--no-embed` (chỉ dùng độ giống từ vựng; khi đó nên hạ `--align-threshold`).
+Tuỳ chọn: `--context` (`full`/`tables`/`none`), `--top-k` (3), `--max-candidates` (số ứng viên gửi LLM mỗi đoạn, 12), `--sim-threshold` (0.5), `--alias-threshold` (0.9), `--no-embed`.
 
-Trên toàn bộ dữ liệu (v1–v3): 1632 đoạn, 541 đoạn có thay đổi, 925 request trích fact (sau khi bỏ trùng) và tối đa 541 request xác minh.
+**Số request** trên toàn bộ dữ liệu (v1–v3), input token ước lượng theo số ký tự:
 
-**Đánh giá:** dùng bộ chấm chuẩn giống WikiSTAR. Có thêm phần chẩn đoán theo từng bước (`diagnostics_a`), cho biết nhãn gold bị mất ở đâu:
-- với đoạn contradiction: văn bản có đổi không, giá trị mới (`marked_span_new`) có được trích thành fact không, có ứng viên *change* không, LLM có xác nhận không, và có đúng loại không;
-- tương tự cho `INFO_LOSS` và `PARAPHRASE`.
+| Bước | Request | Input token |
+|---|---|---|
+| KG của bài gốc (`--context full`) | 606 | ~0,71 triệu (chung cache với thiết lập B) |
+| Trích cặp fact | 536 | ~0,72 triệu |
+| Xác minh | ≤ 538 | ~1,2 triệu |
 
-`marked_span_new` chỉ dùng trong phần chẩn đoán, không dùng khi dự đoán.
+`--context tables` hoặc `none` bỏ hẳn dòng đầu.
 
-Kết quả: `predictions.jsonl` (mỗi đoạn có thay đổi: nhãn, số fact, ứng viên và phán quyết), `metrics.json`.
+**Đánh giá:** dùng bộ chấm chuẩn giống WikiSTAR. Phần chẩn đoán (`diagnostics_a`) cho biết nhãn gold bị mất ở bước nào:
+- với đoạn contradiction: chỗ sửa có nằm trong hunk không, có ứng viên không, có ứng viên chạm chỗ sửa không, LLM có xác nhận không, có đúng loại không;
+- tương tự cho `INFO_LOSS`, và số ứng viên trung bình của đoạn `PARAPHRASE` (nhiễu đưa vào bước xác minh).
+
+`marked_span_*` chỉ dùng trong phần chẩn đoán, không dùng khi dự đoán.
+
+Kết quả: `predictions.jsonl` (mỗi đoạn có thay đổi: nhãn, hunk, ứng viên, ngữ cảnh KG, phán quyết), `metrics.json`.
 
 ### Thiết lập B: mâu thuẫn bên trong `vk` (`--setting B`)
 
@@ -160,7 +203,7 @@ Kết quả: `predictions.jsonl` (mỗi đoạn có thay đổi: nhãn, số fac
 
 **Pipeline** (`kgc/run.py --setting B`):
 
-1. `parse.py`: chia đoạn giống hệt HKGC (`para_idx` khớp annotation), cộng thêm bảng và infobox. `vk` được dựng từ khối của `v0` và `text_new`, đúng cách notebook HKGC tạo `vk`.
+1. `common/parse.py`: chia đoạn giống hệt HKGC (`para_idx` khớp annotation), cộng thêm bảng và infobox. `vk` được dựng từ khối của `v0` và `text_new`, đúng cách notebook HKGC tạo `vk`.
 2. `extract.py`: mỗi đơn vị (đoạn hoặc bảng) là 1 request LLM, trích fact `(subject, relation, object, type, time, evidence)`.
 3. `graph.py`: KG với node là thực thể đã chuẩn hóa (gộp alias bằng embedding) và cạnh là fact kèm nguồn gốc.
 4. Truy hồi: với mỗi fact trong đoạn, tìm fact ở chỗ khác cùng loại, chung node (1-hop) hoặc có subject+relation gần giống, nhưng khác giá trị. Kết quả là các cặp ứng viên.

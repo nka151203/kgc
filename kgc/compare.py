@@ -1,80 +1,165 @@
 """
-Setting A: fact-level comparison of an original paragraph (v0) with its
-revision (vk), through a small knowledge graph of both paragraphs' facts.
+Setting A: fact pairs of the edit + context from the article's knowledge graph.
 
-For one changed paragraph:
-  * the facts of the old and the new text share one DocKG, so entity aliases
-    are merged (embedding) and every fact gets canonical subject/object nodes;
-  * old facts are aligned one-to-one with new facts of the same type
-    (subject+relation similarity, + bonus when they share a canonical node);
-  * an aligned pair whose values differ -> "change" candidate, unless both
-    values occur in both texts (a mere reordering);
-  * an old fact without counterpart whose value is gone from the new text
-    -> "removal" candidate.
-Only these candidates reach the LLM. A changed paragraph without candidates
-is predicted PARAPHRASE without any LLM call.
+  1. parse_pairs: the LLM extracts aligned (old fact, new fact) pairs from the
+     sentence diff of a paragraph (common/diff.py), in one call for both sides,
+     so the two facts of a pair are about the same detail by construction.
+  2. candidates: every field is compared (subject, relation, object, time) at
+     word level (graph.strings_differ). A pair with no differing field is
+     dropped; old only -> "removal"; new only -> "addition".
+  3. ContextKG: the knowledge graph of the original article (facts of its
+     other paragraphs, infobox and tables, aliases merged). For each candidate
+     it returns the facts elsewhere in the article that share a canonical node
+     with it, state one of the edited values (old or new), or have a similar
+     subject+relation: the context the verifier gets.
 """
 from __future__ import annotations
 
-from .graph import DocKG, ENTITY_OBJECT_TYPES, norm
+from common.llm_json import parse_json_object
+
+from .graph import DocKG, ENTITY_OBJECT_TYPES, _contains, _dot, _maybe_acronym, _unit, jaccard, norm, strings_differ, tokens
+from .prompts import FACT_TYPES
+
+FIELDS = ("subject", "relation", "object", "time")
 
 
-def embed_strings(facts: list[dict]) -> list[str]:
-    """Strings DocKG embeds for these facts (used to warm the embedding cache)."""
+def _fact(x) -> dict | None:
+    if not isinstance(x, dict):
+        return None
+    f = {k: str(x.get(k) or "").strip() for k in ("subject", "relation", "object")}
+    t = x.get("time")
+    f["time"] = str(t).strip() if t not in (None, "", "null") else ""
+    return f if (f["subject"] or f["object"]) else None
+
+
+def parse_pairs(response: str) -> list[dict] | None:
+    """[{"type", "old": fact|None, "new": fact|None}]; None if not usable JSON."""
+    obj = parse_json_object(response)
+    if not isinstance(obj, dict) or not isinstance(obj.get("pairs"), list):
+        return None
     out = []
-    for f in facts:
-        out.append(norm(f["subject"]))
-        if f["type"] in ENTITY_OBJECT_TYPES:
-            out.append(norm(f["object"]))
-        out.append(f"{f['subject']} | {f['relation']}")
+    for p in obj["pairs"]:
+        if not isinstance(p, dict):
+            continue
+        old, new = _fact(p.get("old")), _fact(p.get("new"))
+        if old is None and new is None:
+            continue
+        ftype = str(p.get("type") or "OTHER").strip().upper()
+        out.append({"type": ftype if ftype in FACT_TYPES else "OTHER", "old": old, "new": new})
+    return out
+
+
+def candidates(pairs: list[dict], max_candidates: int = 12) -> list[dict]:
+    """Pairs that differ in at least one field, changes first."""
+    changes, removals, additions = [], [], []
+    for p in pairs:
+        o, n = p["old"], p["new"]
+        if o and n:
+            fields = [f for f in FIELDS if strings_differ(o[f], n[f])]
+            if fields:
+                changes.append(dict(p, kind="change", fields=fields))
+        elif o:
+            removals.append(dict(p, kind="removal", fields=[]))
+        else:
+            additions.append(dict(p, kind="addition", fields=[]))
+    return (changes + removals + additions)[:max_candidates]
+
+
+def table_facts(title: str, unit: dict) -> list[dict]:
+    """Rule-based facts of a table / infobox unit ('key: value' lines), no LLM."""
+    out = []
+    for line in unit["text"].split("\n"):
+        if ": " not in line:
+            continue
+        key, value = line.split(": ", 1)
+        out.append({"subject": title, "relation": key.strip(), "object": value.strip(), "type": "OTHER",
+                    "time": None, "evidence": line.strip(), "loc": unit["loc"], "para_idx": None,
+                    "kind": unit["kind"], "section": unit["section"]})
+    return out
+
+
+class ContextKG:
+    """Knowledge graph of the original article, queried by the facts of an edit."""
+
+    def __init__(self, facts: list[dict], embed_fn=None, alias_threshold: float = 0.9):
+        self.kg = DocKG([dict(f) for f in facts])
+        self.kg.canonicalize(embed_fn, alias_threshold)
+        self.kg.embed_keys(embed_fn)
+        self.embed_fn = embed_fn
+        self.alias_threshold = alias_threshold
+        self.names = list(self.kg.alias)
+        self.name_vec = ({n: _unit(v) for n, v in zip(self.names, embed_fn(self.names))}
+                         if embed_fn is not None and self.names else {})
+
+    def node_of(self, name: str) -> str | None:
+        key = norm(name)
+        if not key:
+            return None
+        if key in self.kg.alias:
+            return self.kg.alias[key]
+        if not self.name_vec:
+            return None
+        vec = _unit(self.embed_fn([key])[0])
+        toks = set(key.split())
+        best, best_sim = None, self.alias_threshold
+        for n in self.names:          # same blocking as DocKG.canonicalize
+            if not (toks & set(n.split()) or _maybe_acronym(n) or _maybe_acronym(key)):
+                continue
+            sim = _dot(vec, self.name_vec[n])
+            if sim >= best_sim:
+                best, best_sim = n, sim
+        return self.kg.alias[best] if best else None
+
+    def related(self, query: dict, ftype: str, exclude_loc: str, top_k: int = 3,
+                sim_threshold: float = 0.5, values: tuple = ()) -> list[dict]:
+        """Facts elsewhere in the article about the same thing as ``query``, or
+        stating one of ``values`` (the edited values, old and new)."""
+        vals = [v for v in (norm(x).split() for x in values) if len(" ".join(v)) >= 3]
+        nodes = {self.node_of(query["subject"])}
+        if ftype in ENTITY_OBJECT_TYPES:
+            nodes.add(self.node_of(query["object"]))
+        linked = set()
+        for node in nodes - {None}:
+            linked |= self.kg.node_facts.get(node, set())
+        qvec = None
+        if self.kg.key_vec and self.embed_fn is not None:
+            qvec = _unit(self.embed_fn([f"{query['subject']} | {query['relation']}"])[0])
+        qtok = tokens(query["subject"] + " " + query["relation"])
+        scored = []
+        for g in self.kg.facts:
+            if g["loc"] == exclude_loc:
+                continue
+            sim = (_dot(qvec, self.kg.key_vec[g["id"]]) if qvec is not None and g["id"] in self.kg.key_vec
+                   else jaccard(qtok, tokens(g["subject"] + " " + g["relation"])))
+            is_linked = g["id"] in linked
+            gv = norm(g["object"]).split()
+            has_value = len(" ".join(gv)) >= 3 and any(_contains(gv, v) or _contains(v, gv) for v in vals)
+            if is_linked or has_value or sim >= sim_threshold:
+                scored.append((sim + (0.5 if is_linked else 0.0) + (0.5 if has_value else 0.0), g["id"]))
+        return [self.kg.facts[j] for _, j in sorted(scored, reverse=True)[:top_k]]
+
+
+def embed_strings_for_pairs(cands: list[dict]) -> list[str]:
+    out = []
+    for c in cands:
+        for side in ("old", "new"):
+            f = c.get(side)
+            if f:
+                out += [norm(f["subject"]), norm(f["object"]), f"{f['subject']} | {f['relation']}"]
     return [s for s in out if s]
 
 
-def _present(value: str, text_norm: str) -> bool:
-    v = norm(value)
-    return bool(v) and f" {v} " in f" {text_norm} "
-
-
-def compare_paragraph(old_facts: list[dict], new_facts: list[dict], old_text: str, new_text: str,
-                      embed_fn=None, alias_threshold: float = 0.9, align_threshold: float = 0.6,
-                      max_candidates: int = 12) -> tuple[list[dict], list[dict]]:
-    """Return (facts, candidates). candidates: [{"old": i, "new": j|None, "kind": "change"|"removal"}],
-    indices into facts (old facts first)."""
-    facts = [dict(f, side="old") for f in old_facts] + [dict(f, side="new") for f in new_facts]
-    kg = DocKG(facts)
-    kg.canonicalize(embed_fn, alias_threshold)
-    kg.embed_keys(embed_fn)
-    old = [f for f in facts if f["side"] == "old"]
-    new = [f for f in facts if f["side"] == "new"]
-
-    scored = []
-    for o in old:
-        for n in new:
-            if o["type"] != n["type"] and "OTHER" not in (o["type"], n["type"]):
-                continue
-            s = kg._similarity(o, n)
-            if o.get("subject_node") and o["subject_node"] == n.get("subject_node"):
-                s += 0.25
-            if s >= align_threshold:
-                scored.append((s, o["id"], n["id"]))
-    match: dict[int, int] = {}
-    used_new: set[int] = set()
-    for s, i, j in sorted(scored, reverse=True):
-        if i not in match and j not in used_new:
-            match[i] = j
-            used_new.add(j)
-
-    old_norm, new_norm = norm(old_text), norm(new_text)
-    changes, removals = [], []
-    for o in old:
-        j = match.get(o["id"])
-        if j is not None:
-            n = facts[j]
-            reordered = _present(o["object"], new_norm) and _present(n["object"], old_norm)
-            if DocKG.values_differ(o, n) and not reordered:
-                changes.append({"old": o["id"], "new": j, "kind": "change"})
-        elif _present(o["object"], new_norm):
-            continue                                  # unaligned, but its value is still in the revision
-        elif o["type"] != "OTHER" or len(old) <= max_candidates:
-            removals.append({"old": o["id"], "new": None, "kind": "removal"})
-    return facts, (changes + removals)[:max_candidates]
+def edited_values(c: dict, window: int = 2) -> tuple:
+    """Values the edit touched, on both sides: each changed field's full value and,
+    inside it, the changed words with up to ``window`` preceding words
+    ("8 tháng 5 - 15 tháng 7" -> also "15 tháng 7"). Whole claim if removed/added."""
+    import difflib
+    fields = c["fields"] or ["object"]
+    out = [c[side][k] for side in ("old", "new") if c[side] for k in fields if c[side].get(k)]
+    if c["old"] and c["new"]:
+        for k in fields:
+            ta, tb = norm(c["old"][k]).split(), norm(c["new"][k]).split()
+            for op, i1, i2, j1, j2 in difflib.SequenceMatcher(a=ta, b=tb, autojunk=False).get_opcodes():
+                if op != "equal":
+                    out += [" ".join(ta[max(0, i1 - window):i2]), " ".join(tb[max(0, j1 - window):j2])]
+    return tuple(dict.fromkeys(v for v in out if v))

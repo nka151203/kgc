@@ -1,7 +1,7 @@
 """Verification of candidate pairs by the LLM, several pairs per request."""
 from __future__ import annotations
 
-from .llm_json import parse_json_object
+from common.llm_json import parse_json_object
 from .prompts import PAIR_TEMPLATE, VERIFY_PROMPT
 
 CONFLICT_TYPES = {"TIME", "PERSON", "LOCATION", "QUANTITY", "EVENT"}
@@ -54,28 +54,36 @@ def parse_verdicts(response: str, n_pairs: int) -> list[dict] | None:
 
 # ---- setting A ----------------------------------------------------------------
 
-def build_compare_prompt(title: str, section: str, facts: list[dict], candidates: list[dict], new_text: str) -> str:
-    from .prompts import CLAIM_TEMPLATE, COMPARE_PROMPT
+def _render_fact(f: dict | None) -> str:
+    if not f:
+        return "(not stated)"
+    out = f"{f['subject']} | {f['relation']} | {f['object']}"
+    return out + (f"  (time: {f['time']})" if f.get("time") else "")
+
+
+def build_verify_a_prompt(title: str, section: str, hunks_text: str, cands: list[dict],
+                          context: list[list[dict]]) -> str:
+    from common.labels import render_definitions
+    from .prompts import A_CLAIM_TEMPLATE, VERIFY_A_PROMPT
     blocks = []
-    for k, c in enumerate(candidates, 1):
-        o = facts[c["old"]]
-        if c["new"] is not None:
-            n = facts[c["new"]]
-            m = f'{n["subject"]} | {n["relation"]} | {n["object"]}  (text: {_clip(n["evidence"] or n["object"], 400)})'
-        else:
-            m = "none found"
-        blocks.append(CLAIM_TEMPLATE.format(id=k, type=o["type"], s=o["subject"], r=o["relation"], o=o["object"],
-                                            ev_old=_clip(o["evidence"] or o["object"], 400), match=m))
-    return COMPARE_PROMPT.format(title=title, section=section, claims="\n".join(blocks),
-                                 new_text=_clip(new_text, 6000))
+    for k, (c, ctx) in enumerate(zip(cands, context), 1):
+        lines = [f"     - [{g['section']}] {g['subject']} | {g['relation']} | {g['object']}" for g in ctx]
+        blocks.append(A_CLAIM_TEMPLATE.format(
+            id=k, type=c["type"], kind=c["kind"], old=_render_fact(c["old"]), new=_render_fact(c["new"]),
+            fields=", ".join(c["fields"]) or ("whole claim removed" if c["kind"] == "removal" else "whole claim added"),
+            context="\n".join(lines) or "     (none found)"))
+    return VERIFY_A_PROMPT.format(title=title, section=section, definitions=render_definitions(),
+                                  hunks=hunks_text, claims="\n".join(blocks))
 
 
-def parse_compare(response: str, n_claims: int) -> list[dict] | None:
-    """One verdict per claim (missing ids -> "same"); None if unparsable."""
+def parse_verify_a(response: str, cands: list[dict]) -> list[dict] | None:
+    """One verdict per claim (missing ids -> "same"); None if unparsable.
+    A conflict without a valid type takes the type the extractor gave the
+    claim; if that is OTHER too, the verdict is kept as "untyped" (not a label)."""
     obj = parse_json_object(response)
     if not isinstance(obj, dict) or not isinstance(obj.get("results"), list):
         return None
-    out = [{"status": "same", "type": None, "reason": ""} for _ in range(n_claims)]
+    out = [{"verdict": "same", "type": None, "reason": ""} for _ in cands]
     for r in obj["results"]:
         if not isinstance(r, dict):
             continue
@@ -83,13 +91,18 @@ def parse_compare(response: str, n_claims: int) -> list[dict] | None:
             k = int(r.get("id")) - 1
         except (TypeError, ValueError):
             continue
-        if not 0 <= k < n_claims:
+        if not 0 <= k < len(cands):
             continue
-        status = str(r.get("status") or "same").strip().lower()
+        verdict = str(r.get("verdict") or "same").strip().lower()
+        if verdict not in ("conflict", "removed", "same"):
+            verdict = "same"
+        if verdict == "removed" and cands[k]["kind"] == "addition":
+            verdict = "same"                       # nothing of the original was removed
         ctype = str(r.get("type") or "").strip().upper()
-        if status == "changed" and ctype not in CONFLICT_TYPES:
-            ctype = "EVENT"                            # changed but untyped: most generic conflict
-        out[k] = {"status": status if status in ("same", "changed", "removed") else "same",
-                  "type": ctype if status == "changed" else None,
+        if verdict == "conflict" and ctype not in CONFLICT_TYPES:
+            ctype = cands[k]["type"] if cands[k]["type"] in CONFLICT_TYPES else None
+            if ctype is None:
+                verdict = "untyped"
+        out[k] = {"verdict": verdict, "type": ctype if verdict == "conflict" else None,
                   "reason": str(r.get("reason") or "")}
     return out
