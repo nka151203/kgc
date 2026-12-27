@@ -156,7 +156,7 @@ Toàn bộ dữ liệu: 538 section có thay đổi, 535 request (3 section khô
 
 ## KGC: phát hiện xung đột bằng KG của fact
 
-`kgc/run.py` nhận cùng đầu vào với WikiSTAR (`v0` và `vk`), dùng cùng bước ghép section, dự đoán cùng nhãn và được chấm bằng cùng bộ chấm. Cache LLM nằm ở `CDC/result/kgc/<model>/llm_cache.jsonl`, dùng chung cho mọi cấu hình; kết quả của từng cấu hình nằm ở `CDC/result/kgc/<model>/<label>_<context>[_single]/` (ví dụ `kg_full/`, `kg_full_single/`, `llm_full/`, `kg_none/`).
+`kgc/run.py` nhận cùng đầu vào với WikiSTAR (`v0` và `vk`), dùng cùng bước ghép section, dự đoán cùng nhãn và được chấm bằng cùng bộ chấm. Cache LLM nằm ở `CDC/result/kgc/<model>/llm_cache.jsonl`, dùng chung cho mọi cấu hình; kết quả của từng cấu hình nằm ở `CDC/result/kgc/<model>/<label>_<context>/` (ví dụ `kg_full/`, `llm_full/`, `kg_none/`).
 
 **Pipeline** (`kgc/run.py`, `kgc/compare.py`), cho mỗi cặp `(v0, vk)`:
 
@@ -186,21 +186,20 @@ Toàn bộ dữ liệu: 538 section có thay đổi, 535 request (3 section khô
 7. **Ngữ cảnh từ KG** cho các ứng viên gửi LLM, bỏ qua các chunk chứa câu bị sửa:
    - các **section** khác có nhắc đến thực thể của ứng viên (qua cạnh *mentioned_in*);
    - tối đa `--top-k` (3) **fact** mà chung node thực thể, **hoặc** có giá trị chuẩn hóa tương thích với giá trị bị sửa, **hoặc** có `subject | relation` gần giống (≥ `--sim-threshold`); xếp theo thứ tự đó. Mỗi fact hiện kèm số nơi nhắc, các section và câu gốc.
-8. **Nhãn của section**, xếp hạng theo độ chồng lấn với diff, quyết định chắc chắn đứng trước: `conflict` → `{TYPE}_CONFLICT`, `removed` → `INFO_LOSS`; không có → `NO_CHANGE`. `--single-label` chỉ giữ nhãn đứng đầu. Sau đó chiếu xuống đoạn như WikiSTAR.
+8. **Nhãn của section**, xếp hạng theo độ chồng lấn với diff, quyết định chắc chắn đứng trước: `conflict` → `{TYPE}_CONFLICT`, `removed` → `INFO_LOSS`; không có → `NO_CHANGE`. KGC giữ **mọi nhãn** của section (đa nhãn, giống bản chất của WikiSTAR). Sau đó chiếu xuống đoạn như WikiSTAR.
 
-**Một nhãn mỗi section** (`--single-label`, cả ba phương pháp): HKGC gán đúng một nhãn cho mỗi đoạn, nên một phương pháp trả 2–5 nhãn sẽ bị tính thêm false positive. Cờ này giữ một nhãn: WikiSTAR và diff + LLM giữ nhãn đầu tiên trong câu trả lời của model; KGC giữ nhãn xếp hạng cao nhất. Đây là quy tắc dựa vào hiểu biết về dữ liệu, nên báo cáo cả hai chế độ.
+**Đa nhãn:** WikiSTAR vốn là bài toán đa nhãn (prompt gốc: *"you may choose one or more tags as needed"*), nên KGC cũng dự đoán đa nhãn và so với WikiSTAR nguyên bản. HKGC gán một nhãn cho mỗi đoạn, nên mỗi nhãn thừa bị tính là false positive cho mọi phương pháp như nhau. (WikiSTAR và diff + LLM vẫn có cờ `--single-label` để tham khảo; KGC không dùng.)
 
 ```bash
 python CDC/kgc/run.py --dry-run                  # đếm request từng bước, không gọi API
 python CDC/kgc/run.py --limit-docs 2             # chạy thử
 python CDC/kgc/run.py                            # 65 bài, v1 v2 v3, --label kg --context full
-python CDC/kgc/run.py --single-label             # một nhãn mỗi section
 python CDC/kgc/run.py --context none             # ablation: không KG (chỉ còn luật trên giá trị có kiểu)
 python CDC/kgc/run.py --label llm                # ablation: LLM quyết mọi ứng viên, KG chỉ là ngữ cảnh
 python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg_full/metrics.json
 ```
 
-Tuỳ chọn: `--label` (`kg`/`llm`), `--single-label`, `--context` (`full`/`tables`/`none`), `--top-k` (3), `--max-candidates` (số ứng viên gửi LLM mỗi section, 12), `--sim-threshold` (0.5), `--alias-threshold` (0.9), `--no-embed` (KG không dùng embedding; bước ghép section vẫn dùng), `--title-threshold`/`--content-threshold`/`--lookback` (của linker, giống WikiSTAR).
+Tuỳ chọn: `--label` (`kg`/`llm`), `--context` (`full`/`tables`/`none`), `--top-k` (3), `--max-candidates` (số ứng viên gửi LLM mỗi section, 12), `--sim-threshold` (0.5), `--alias-threshold` (0.9), `--no-embed` (KG không dùng embedding; bước ghép section vẫn dùng), `--title-threshold`/`--content-threshold`/`--lookback` (của linker, giống WikiSTAR).
 
 **Số request** trên toàn bộ dữ liệu (v1–v3):
 

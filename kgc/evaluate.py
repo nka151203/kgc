@@ -108,7 +108,7 @@ def print_report(report: dict) -> None:
 
     run = report.get("run", {})
     print("\n=== KGC (v0 vs vk: WikiSTAR section mapping -> sentence diff -> fact pairs -> KG -> labels) ===")
-    for k in ("llm_model", "embedding_model", "versions", "docs", "label", "single_label", "context",
+    for k in ("llm_model", "embedding_model", "versions", "docs", "label", "context",
               "changed_sections", "match_types",
               "context_requests", "pair_requests", "verify_requests", "context_facts",
               "extraction_parse_failures", "verify_parse_failures", "request_failures"):

@@ -30,7 +30,7 @@ the KG's entity nodes, values through the typed form the extractor writes
                a removed fact still stated in the new section    -> same
                everything else is "ambiguous" and goes to the LLM with what the
                KG knows about the old and the new value
-  6. label   : ranked labels per section; --single-label keeps the top one
+  6. label   : every label of the section (multi-label, like WikiSTAR), ranked
 """
 from __future__ import annotations
 

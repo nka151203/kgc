@@ -29,7 +29,7 @@ Per (doc, vk):
                 --label llm (ablation, previous design): one LLM call per
                 section verifies and types every candidate
   7. predict  : ranked labels per section (diff overlap, rule-certain first);
-                --single-label keeps the top one; section labels ->
+                every label is kept (multi-label, like WikiSTAR); section labels ->
                 paragraphs with WikiSTAR's projection (unchanged paragraph ->
                 NONE, NO_CHANGE -> PARAPHRASE)
 
@@ -39,13 +39,12 @@ Usage
   python CDC/kgc/run.py --dry-run           # request estimate per step, no API
   python CDC/kgc/run.py --limit-docs 2      # quick check
   python CDC/kgc/run.py                     # all 65 articles, v1 v2 v3
-  python CDC/kgc/run.py --single-label      # one label per section
   python CDC/kgc/run.py --context none      # ablation: no KG (rules on typed values only)
   python CDC/kgc/run.py --label llm         # ablation: the LLM decides every candidate
   python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg_full/metrics.json
 
 The LLM cache is CDC/result/kgc/<model>/llm_cache.jsonl (shared by every
-configuration); outputs go to CDC/result/kgc/<model>/<label>_<context>[_single]/.
+configuration); outputs go to CDC/result/kgc/<model>/<label>_<context>/.
 """
 from __future__ import annotations
 
@@ -160,7 +159,7 @@ def run(args, annotations, doc_keys, titles, out_dir):
         return
 
     llm = ChatLLM(out_dir / "llm_cache.jsonl")       # one cache per model, shared by every configuration
-    run_dir = out_dir / f"{args.label}_{args.context}{'_single' if args.single_label else ''}"
+    run_dir = out_dir / f"{args.label}_{args.context}"
     run_dir.mkdir(parents=True, exist_ok=True)
     n_request_fail = n_extract_fail = 0
 
@@ -294,8 +293,6 @@ def run(args, annotations, doc_keys, titles, out_dir):
                                             if c.get("verdict") == "conflict" and c.get("type")))
                 if not ranked and any(c.get("verdict") == "removed" for c in cands):
                     ranked = ["INFO_LOSS"]
-            if args.single_label:
-                ranked = ranked[:1]
             labs = set(ranked) or {NO_CHANGE}
             pred_by_section[u["key"]] = labs
             rec = {"key": u["key"], "pred": ranked or [NO_CHANGE], "match_type": u["match_type"],
@@ -333,7 +330,7 @@ def run(args, annotations, doc_keys, titles, out_dir):
         "llm_model": os.environ.get("LLM_MODEL_NAME"),
         "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME") if embedder else None,
         "versions": args.versions, "docs": len(doc_keys), "context": args.context, "label": args.label,
-        "single_label": args.single_label,
+
         "changed_sections": len(units), "match_types": match_types, "context_requests": len(ctx_jobs),
         "pair_requests": len(pair_jobs), "verify_requests": len(verify_jobs),
         "context_facts": sum(len(v) for v in ctx_facts.values()),
@@ -342,7 +339,7 @@ def run(args, annotations, doc_keys, titles, out_dir):
                  "facts_in_several_chunks", "entities_in_several_sections")} if ctx_kg else None),
         "extraction_parse_failures": n_extract_fail, "verify_parse_failures": n_verify_fail,
         "request_failures": n_request_fail,
-        "params": {k: getattr(args, k) for k in ("label", "single_label", "context", "max_candidates", "top_k", "sim_threshold",
+        "params": {k: getattr(args, k) for k in ("label", "context", "max_candidates", "top_k", "sim_threshold",
                                                  "alias_threshold", "no_embed", "title_threshold",
                                                  "content_threshold", "lookback")},
     }
@@ -365,8 +362,6 @@ def main():
     ap.add_argument("--label", choices=["kg", "llm"], default="kg",
                     help="kg: labels from KG rules, the LLM only settles what they cannot; "
                          "llm: the LLM verifies and types every candidate (previous design, ablation)")
-    ap.add_argument("--single-label", action="store_true",
-                    help="keep one label per section: the top-ranked one (same rule as the baselines' flag)")
     ap.add_argument("--max-candidates", type=int, default=12, help="claims sent to the verifier per paragraph")
     ap.add_argument("--top-k", type=int, default=3, help="related KG facts shown per claim")
     ap.add_argument("--sim-threshold", type=float, default=0.5,
