@@ -10,9 +10,11 @@ comes from the graph.
   2. diff     : sentence diff of the two sections (common/diff.py); no hunk ->
                 NO_CHANGE
   3. chunk    : MiniRAG token chunking (kgc/chunking.py: tiktoken gpt-4o,
-                --chunk-tokens 1200, --chunk-overlap 100), each section of v0 cut
-                on its own (the article's KG, cached, shared by v1-v3; --context),
-                and each side of each edit (original / revised changed sentences)
+                --chunk-tokens 1200, --chunk-overlap 100), each WikiSTAR section
+                cut on its own: every section of v0 (the article's KG, cached,
+                shared by v1-v3; --context), and the old and new section of each
+                edit (--edit-scope section; the old section's chunks are the KG's
+                own) or only their changed sentences (--edit-scope hunks)
   4. extract  : one MiniRAG-style call per chunk (kgc/minirag.py): entity and
                 relationship records; MiniRAG merge (majority-vote entity types,
                 merged edges), entity nodes linked to *section* nodes, alias
@@ -33,6 +35,7 @@ Usage
   python CDC/kgc/run.py --limit-docs 2      # quick check
   python CDC/kgc/run.py                     # all 65 articles, v1 v2 v3
   python CDC/kgc/run.py --context none      # ablation: no article KG (edit graphs only)
+  python CDC/kgc/run.py --edit-scope hunks  # ablation: edit graphs from the changed sentences only
   python CDC/kgc/run.py --label llm         # ablation: the LLM classifies
   python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg_full/metrics.json
 
@@ -305,21 +308,19 @@ def run_llm(args, annotations, doc_keys, titles, out_dir):
     print(f"\nresults: {run_dir}")
 
 
-def kg_section_texts(data: Path, doc_key: str, context: str) -> dict[str, str]:
-    """Text of every section of v0 for the article's KG, keyed by the WikiSTAR
-    section title (the same section nodes as the edits). A unit (HKGC paragraph,
-    infobox, table) goes to the WikiSTAR section containing it; one that is not
-    found in any (an infobox is stored raw there) goes to its own heading if
-    WikiSTAR has it, else to the section of the previous unit."""
-    ws = extract_sections_with_content(read_revision(data, doc_key, "v0"))
-    out, prev = {}, None
-    for x in v0_units(data, doc_key):
-        sec = section_of(x["text"], ws) or (x["section"] if x["section"] in ws else prev) or x["section"]
-        prev = sec
-        if context == "full" or x["kind"] != "paragraph":
-            out.setdefault(sec, []).append(x["text"])
-    return {sec: "\n\n".join(ts) for sec, ts in out.items()}
-
+def kg_section_texts(v0_sections: dict, context: str) -> dict[str, str]:
+    """Text of every v0 section for the article's KG: the WikiSTAR section
+    content (the same text the edits are cut from, infobox and tables as
+    markdown tables), keyed by the WikiSTAR title. --context tables keeps only
+    the table rows of each section."""
+    out = {}
+    for title, info in v0_sections.items():
+        text = info["content"]
+        if context == "tables":
+            text = "\n".join(line for line in text.split("\n") if line.lstrip().startswith("|"))
+        if text.strip():
+            out[title] = text
+    return out
 
 def run_graph(args, annotations, doc_keys, titles, out_dir):
     """--label kg (default): MiniRAG-style extraction by the (small) LM, labels from a graph diff."""
@@ -344,7 +345,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         return [build_prompt(titles[d], section, c["content"])
                 for c in chunking_by_token_size(text, args.chunk_overlap, args.chunk_tokens)]
 
-    kg_sections = {d: kg_section_texts(args.data, d, args.context) if args.context != "none" else {}
+    kg_sections = {d: kg_section_texts(sections[(d, "v0")], args.context) if args.context != "none" else {}
                    for d in doc_keys}
     prompts: dict[str, object] = {}
     kg_chunks = {}                                   # doc -> [(section, prompt)]
@@ -356,15 +357,20 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     for u in with_hunks:
         d = u["key"][0]
         for side in ("old", "new"):
-            text = "\n".join(h[side] for h in u["hunks"] if h[side])
-            u[f"{side}_prompts"] = chunk_prompts(d, u["section"], text) if text.strip() else []
+            sec = u["old_section"] if side == "old" else u["section"]
+            if args.edit_scope == "section":     # whole sections: the old side is the KG's own chunks (cached)
+                text = u[side] or ""
+            else:                                # ablation: only the changed sentences
+                text = "\n".join(h[side] for h in u["hunks"] if h[side])
+            u[f"{side}_prompts"] = chunk_prompts(d, sec, text) if text.strip() else []
             for p in u[f"{side}_prompts"]:
                 prompts.setdefault(p, None)
     n_sec = sum(len(v) for v in kg_sections.values())
     print(f"[prep] {len(units)} changed sections (match types {match_types}), {len(with_hunks)} with hunks; "
           f"context={args.context}: {n_sec} v0 sections -> {sum(len(v) for v in kg_chunks.values())} chunks "
           f"({args.chunk_tokens} tokens, overlap {args.chunk_overlap}); {n_kg} KG extraction requests, "
-          f"{len(prompts) - n_kg} edit extraction requests; no LLM classification")
+          f"{len(prompts) - n_kg} edit extraction requests (--edit-scope {args.edit_scope}); "
+          f"no LLM classification")
     if args.dry_run:
         with (out_dir / "prompts.jsonl").open("w", encoding="utf-8") as f:
             for d, cs in kg_chunks.items():
@@ -381,7 +387,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         return
 
     llm = ChatLLM(out_dir / "llm_cache.jsonl")       # one cache per model, shared by every configuration
-    run_dir = out_dir / f"kg_{args.context}"
+    run_dir = out_dir / (f"kg_{args.context}" + ("" if args.edit_scope == "section" else "_hunks"))
     run_dir.mkdir(parents=True, exist_ok=True)
     keys = list(prompts)
     raw = run_pool(lambda prompt: llm.complete(prompt), keys, args.workers, "extract")
@@ -450,7 +456,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
                 ("entity_nodes", "relationship_edges", "section_nodes", "entity_section_links",
                  "entities_in_several_sections")}
                if any(kgs.values()) else None),
-        "params": {k: getattr(args, k) for k in ("context", "chunk_tokens", "chunk_overlap", "alias_threshold",
+        "params": {k: getattr(args, k) for k in ("context", "edit_scope", "chunk_tokens", "chunk_overlap", "alias_threshold",
                                                  "relation_threshold", "no_embed",
                                                  "title_threshold", "content_threshold", "lookback")},
     }
@@ -473,6 +479,9 @@ def main():
     ap.add_argument("--label", choices=["kg", "llm"], default="kg",
                     help="kg: MiniRAG-style extraction, labels from a graph diff, no LLM classification; "
                          "llm: fact pairs + LLM verification of every candidate (ablation)")
+    ap.add_argument("--edit-scope", choices=["section", "hunks"], default="section",
+                    help="--label kg: build the two edit graphs from the whole old / new section (default) or "
+                         "only from the changed sentences (ablation)")
     ap.add_argument("--chunk-tokens", type=int, default=1200, help="MiniRAG chunk size (tiktoken gpt-4o tokens)")
     ap.add_argument("--chunk-overlap", type=int, default=100, help="MiniRAG chunk overlap (tokens)")
     ap.add_argument("--relation-threshold", type=float, default=0.8,

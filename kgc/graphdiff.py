@@ -2,8 +2,8 @@
 Labels from a graph diff (--label kg): no LLM decides anything here.
 
 For one changed section, the small LM has extracted (kgc/minirag.py) a graph of
-the original changed sentences (G_old) and one of the revised sentences
-(G_new); the article's graph (KG, every unit of v0) resolves and types them.
+the original section (G_old) and one of the revised section (G_new), or of the
+changed sentences only (--edit-scope hunks); the article's graph (KG, every unit of v0) resolves and types them.
 
   1. resolve : every entity of G_old / G_new is mapped to a KG node (same name,
                alias by embedding) or kept local; typed values (dates,
@@ -13,7 +13,8 @@ the original changed sentences (G_old) and one of the revised sentences
   3. align   : old and new entities are the same when they resolve to the same
                node, have compatible values, or are aliases of each other
   4. anchor  : only entities whose words the sentence diff marks as changed
-               take part (the rest is the unchanged text, re-extracted)
+               can make a finding; the rest of the section is context
+               (neighbours, relationships, type votes)
   5. findings, by graph operation:
        substitution  an old entity is gone and a new entity of the same type
                      takes its place (same neighbours in the graph, or the same

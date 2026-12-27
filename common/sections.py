@@ -308,7 +308,8 @@ def section_pairs(data_dir: Path, doc_keys: list[str], versions: list[str], embe
     the previous section the WikiSTAR linker found for them.
     Returns (units, sections) with
       units    [{"key": (doc, ver, section), "section", "old": previous content
-                 or None (first-time / no match), "new", "match_type"}]
+                 or None (first-time / no match), "old_section": its title, "new",
+                 "match_type"}]
       sections {(doc, rev): WikiSTAR sections} for project_to_paragraphs."""
     units, sections = [], {}
     for d in doc_keys:
@@ -320,6 +321,7 @@ def section_pairs(data_dir: Path, doc_keys: list[str], versions: list[str], embe
                     continue
                 units.append({"key": (d, v, r["Section"]), "section": r["Section"],
                               "old": r["Flexible_Previous_Content"] if has_previous(r) else None,
+                              "old_section": r.get("Flexible_Previous_Section") if has_previous(r) else None,
                               "new": r[CHANGED_CONTENT], "match_type": r["Flexible_Match_Type"]})
     return units, sections
 
