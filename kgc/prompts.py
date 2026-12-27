@@ -47,7 +47,7 @@ Rules:
 {hunks}
 """
 
-VERIFY_PROMPT = """An editor revised one section of the Wikipedia article "{title}" (section "{section}"). The changed sentences are shown first (ORIGINAL vs REVISED). Then come the claims that differ between the two texts, each with related facts that the article's knowledge graph holds elsewhere in the article (other parts, infobox and tables of the original revision).
+VERIFY_PROMPT = """An editor revised one section of the Wikipedia article "{title}" (section "{section}"). The changed sentences are shown first (ORIGINAL vs REVISED). Then come the claims that differ between the two texts, each with the sections where the article's knowledge graph finds its entities mentioned again, and related facts it holds elsewhere in the article (other parts, infobox and tables of the original revision), with the sentences that state them.
 
 Labels:
 {definitions}
@@ -73,6 +73,7 @@ CLAIM_TEMPLATE = """Claim {id} ({type}; {kind}):
    original: {old}
    revised:  {new}
    differs in: {fields}
+   where the article mentions it elsewhere: {mentions}
    related facts elsewhere in the article:
 {context}
 """

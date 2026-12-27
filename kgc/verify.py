@@ -1,4 +1,4 @@
-"""Verification: one LLM call per changed paragraph with candidates."""
+"""Verification: one LLM call per changed section with candidates."""
 from __future__ import annotations
 
 from common.llm_json import parse_json_object
@@ -13,19 +13,39 @@ def _render_fact(f: dict | None) -> str:
     return out + (f"  (time: {f['time']})" if f.get("time") else "")
 
 
+def _clip(text: str, n: int) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= n else text[:n] + " …"
+
+
+def _render_context(g: dict, max_sources: int = 2) -> str:
+    srcs = g.get("sources", [])
+    shown = "; ".join(f"[{x['section']}] \"{_clip(x['evidence'], 200)}\"" if x["evidence"] else f"[{x['section']}]"
+                      for x in srcs[:max_sources])
+    more = f"; +{len(srcs) - max_sources} more" if len(srcs) > max_sources else ""
+    return (f"     - {g['subject']} | {g['relation']} | {g['object']}\n"
+            f"         stated in {len(srcs)} place(s): {shown}{more}")
+
+
+def _render_mentions(m: dict) -> str:
+    return "; ".join(f"\"{name}\" in {', '.join(secs[:6])}{' …' if len(secs) > 6 else ''}"
+                     for name, secs in m.items()) or "(nowhere else)"
+
+
 def build_verify_prompt(title: str, section: str, hunks_text: str, cands: list[dict],
-                          context: list[list[dict]]) -> str:
+                        context: list[list[dict]], mentions: list[dict] | None = None) -> str:
     from common.labels import render_definitions
     from .prompts import CLAIM_TEMPLATE, VERIFY_PROMPT
+    mentions = mentions or [{} for _ in cands]
     blocks = []
-    for k, (c, ctx) in enumerate(zip(cands, context), 1):
-        lines = [f"     - [{g['section']}] {g['subject']} | {g['relation']} | {g['object']}" for g in ctx]
+    for k, (c, ctx, m) in enumerate(zip(cands, context, mentions), 1):
         blocks.append(CLAIM_TEMPLATE.format(
             id=k, type=c["type"], kind=c["kind"], old=_render_fact(c["old"]), new=_render_fact(c["new"]),
             fields=", ".join(c["fields"]) or ("whole claim removed" if c["kind"] == "removal" else "whole claim added"),
-            context="\n".join(lines) or "     (none found)"))
+            mentions=_render_mentions(m),
+            context="\n".join(_render_context(g) for g in ctx) or "     (none found)"))
     return VERIFY_PROMPT.format(title=title, section=section, definitions=render_definitions(),
-                                  hunks=hunks_text, claims="\n".join(blocks))
+                                hunks=hunks_text, claims="\n".join(blocks))
 
 
 def parse_verdicts(response: str, cands: list[dict]) -> list[dict] | None:

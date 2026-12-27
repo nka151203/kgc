@@ -191,10 +191,14 @@ def run(args, annotations, doc_keys, titles, out_dir):
         # the edited text itself is not context: skip the v0 units holding a changed sentence
         old_sents = [s for h in u["hunks"] for s in split_sentences(h["old"])]
         exclude = {x["loc"] for x in ctx_units[d] if any(s in x["text"] for s in old_sents)}
-        context = []
+        context, mentions = [], []
         for c in u["candidates"]:
-            found, seen = [], set()
+            found, seen, ment = [], set(), {}
             if d in ctx_kg:
+                for side in ("old", "new"):
+                    if c[side]:
+                        for name, secs in ctx_kg[d].mentions(c[side], c["type"], exclude).items():
+                            ment.setdefault(name, secs)
                 for side in ("old", "new"):
                     if c[side]:
                         for g in ctx_kg[d].related(c[side], c["type"], exclude, args.top_k, args.sim_threshold,
@@ -202,10 +206,11 @@ def run(args, annotations, doc_keys, titles, out_dir):
                             if g["id"] not in seen:
                                 seen.add(g["id"])
                                 found.append(g)
-            c["context"] = found[:args.top_k]
+            c["context"], c["mentions"] = found[:args.top_k], ment
             context.append(c["context"])
+            mentions.append(ment)
         verify_jobs.append((u, build_verify_prompt(titles[d], u["section"], u["hunks_text"], u["candidates"],
-                                                   context)))
+                                                   context, mentions)))
     print(f"[kg] {len(verify_jobs)} of {len(units)} changed sections have candidates -> verification")
     raw = run_pool(lambda job: llm.complete(job[1]), verify_jobs, args.workers, "verify")
     n_verify_fail = 0
@@ -239,7 +244,10 @@ def run(args, annotations, doc_keys, titles, out_dir):
                                    "old": c["old"], "new": c["new"], "verdict": c.get("verdict"),
                                    "verdict_type": c.get("type") if c.get("verdict") == "conflict" else None,
                                    "reason": c.get("reason"), "n_context": len(c.get("context", [])),
-                                   "context": [{k: g[k] for k in ("section", "subject", "relation", "object")}
+                                   "mentions": c.get("mentions", {}),
+                                   "context": [{"subject": g["subject"], "relation": g["relation"],
+                                                "object": g["object"],
+                                                "sections": [x["section"] for x in g["sources"]]}
                                                for g in c.get("context", [])]} for c in cands]}
             records.append(rec)
             d, v, sec = u["key"]
@@ -264,6 +272,9 @@ def run(args, annotations, doc_keys, titles, out_dir):
         "changed_sections": len(units), "match_types": match_types, "context_requests": len(ctx_jobs),
         "pair_requests": len(pair_jobs), "verify_requests": len(verify_jobs),
         "context_facts": sum(len(v) for v in ctx_facts.values()),
+        "kg": ({k: sum(kg.kg.stats()[k] for kg in ctx_kg.values()) for k in
+                ("entity_nodes", "chunk_nodes", "mentioned_in_edges", "raw_facts", "merged_facts",
+                 "facts_in_several_chunks", "entities_in_several_sections")} if ctx_kg else None),
         "extraction_parse_failures": n_extract_fail, "verify_parse_failures": n_verify_fail,
         "request_failures": n_request_fail,
         "params": {k: getattr(args, k) for k in ("context", "max_candidates", "top_k", "sim_threshold",

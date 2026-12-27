@@ -160,19 +160,24 @@ Toàn bộ dữ liệu: 538 section có thay đổi, 535 request (3 section khô
 
 1. **Ghép section** (`common/sections.py`, mục trên): các section có thay đổi của vk, mỗi section kèm section trước đó.
 2. **Diff câu** (`common/diff.py`): các *hunk* (câu cũ, câu mới) kèm danh sách từ bị đổi, giống hệt baseline diff + LLM. Không còn hunk → `NO_CHANGE`.
-3. **KG của bài gốc** (`--context`):
+3. **KG của bài gốc** (`--context`), dựng một lần cho mỗi bài:
    - `full` (mặc định): trích fact từ mọi đơn vị của `v0` (đoạn văn, infobox, bảng), mỗi đơn vị 1 request, có cache;
    - `tables`: chỉ fact của infobox và bảng, đổi bằng luật, không tốn request;
    - `none`: không có ngữ cảnh.
+
+   Đồ thị có hai loại node, theo kiểu MiniRAG (`kgc/graph.py`):
+   - **node thực thể**: tên đã chuẩn hóa, các tên gọi khác được gộp bằng embedding;
+   - **node chunk**: đơn vị chứa fact (đoạn văn, infobox, bảng), kèm tên section.
+
+   Cạnh *mentioned_in* nối thực thể với mọi chunk nhắc đến nó, nên một thực thể nối được tất cả các section nhắc lại nó. Cạnh fact `thực thể —quan hệ→ giá trị` được **gộp giữa các section**: cùng (thực thể, quan hệ, giá trị, thời gian) thì thành một cạnh, giữ danh sách nguồn (section, câu gốc).
 4. **Trích cặp fact:** mỗi section tốn 1 request. LLM đọc các hunk và trả về các cặp `(fact cũ, fact mới)` về cùng một chi tiết, nên hai fact của một cặp thẳng hàng ngay từ đầu.
 5. **So mọi trường** của cặp: `subject`, `relation`, `object`, `time`, so ở mức từ (`"1"` khác `"12"`; `"tháng 7"` và `"15 tháng 7"` coi là giống, vì chỉ cụ thể hơn).
    - có trường khác → ứng viên *change*;
    - chỉ có fact cũ → *removal*; chỉ có fact mới → *addition*;
    - không có ứng viên → `NO_CHANGE`, không gọi LLM.
-6. **Ngữ cảnh từ KG:** với mỗi ứng viên, lấy tối đa `--top-k` (3) fact ở chỗ khác trong bài (trừ các đơn vị chứa câu bị sửa) mà
-   - chung node thực thể (sau khi gộp alias), **hoặc**
-   - chứa giá trị bị sửa, cũ hoặc mới, kể cả cụm từ bị đổi (`"15 tháng 7"`), **hoặc**
-   - có `subject | relation` gần giống.
+6. **Ngữ cảnh từ KG**, bỏ qua các chunk chứa câu bị sửa:
+   - các **section** khác có nhắc đến thực thể của ứng viên (qua cạnh *mentioned_in*);
+   - tối đa `--top-k` (3) **fact** mà chung node thực thể, **hoặc** chứa giá trị bị sửa (cũ hoặc mới, kể cả cụm từ bị đổi như `"15 tháng 7"`), **hoặc** có `subject | relation` gần giống. Mỗi fact hiện kèm số nơi nhắc, các section và câu gốc.
 7. **Xác minh:** mỗi section có ứng viên tốn 1 request. LLM nhận các hunk, định nghĩa nhãn, các ứng viên và ngữ cảnh KG của từng ứng viên, rồi trả về `conflict` (kèm loại), `removed` hoặc `same`. Nếu LLM không nêu loại thì dùng loại do bước 4 gán; nếu vẫn không có loại thì bỏ, không gán mặc định.
 8. **Nhãn:** có `conflict` → `{TYPE}_CONFLICT`; nếu không, có `removed` → `INFO_LOSS`; còn lại → `NO_CHANGE`. Sau đó chiếu xuống đoạn như WikiSTAR.
 
@@ -195,6 +200,8 @@ Tuỳ chọn: `--context` (`full`/`tables`/`none`), `--top-k` (3), `--max-candid
 | Xác minh | ≤ 535 |
 
 `--context tables` hoặc `none` bỏ hẳn dòng đầu.
+
+Báo cáo in thêm thống kê KG: số node thực thể, node chunk, cạnh *mentioned_in*, số fact trước và sau khi gộp, số thực thể được nhắc ở nhiều section.
 
 **Đánh giá:** dùng bộ chấm chuẩn giống WikiSTAR. Phần chẩn đoán (`kgc/evaluate.py`) cho biết nhãn gold bị mất ở bước nào:
 - với đoạn contradiction: section của nó có được gửi không, chỗ sửa có nằm trong hunk không, có ứng viên không, có ứng viên chạm chỗ sửa không, LLM có xác nhận không, có đúng loại không;

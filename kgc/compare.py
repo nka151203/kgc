@@ -7,11 +7,12 @@ Fact pairs of the edit + context from the article's knowledge graph.
   2. candidates: every field is compared (subject, relation, object, time) at
      word level (graph.strings_differ). A pair with no differing field is
      dropped; old only -> "removal"; new only -> "addition".
-  3. ContextKG: the knowledge graph of the original article (facts of its
-     other paragraphs, infobox and tables, aliases merged). For each candidate
-     it returns the facts elsewhere in the article that share a canonical node
-     with it, state one of the edited values (old or new), or have a similar
-     subject+relation: the context the verifier gets.
+  3. ContextKG: the knowledge graph of the original article (graph.DocKG:
+     entity nodes linked to the chunks / sections that mention them, facts
+     merged across sections). For each candidate it returns the sections its
+     entities are mentioned in, and the facts elsewhere in the article that
+     share a canonical node with it, state one of the edited values (old or
+     new), or have a similar subject+relation: the context the verifier gets.
 """
 from __future__ import annotations
 
@@ -84,6 +85,7 @@ class ContextKG:
     def __init__(self, facts: list[dict], embed_fn=None, alias_threshold: float = 0.9):
         self.kg = DocKG([dict(f) for f in facts])
         self.kg.canonicalize(embed_fn, alias_threshold)
+        self.kg.merge()                       # chunk nodes + facts merged across sections
         self.kg.embed_keys(embed_fn)
         self.embed_fn = embed_fn
         self.alias_threshold = alias_threshold
@@ -113,7 +115,8 @@ class ContextKG:
     def related(self, query: dict, ftype: str, exclude_locs: set, top_k: int = 3,
                 sim_threshold: float = 0.5, values: tuple = ()) -> list[dict]:
         """Facts elsewhere in the article about the same thing as ``query``, or
-        stating one of ``values`` (the edited values, old and new)."""
+        stating one of ``values`` (the edited values, old and new). Each returned
+        fact carries its sources outside ``exclude_locs`` (the edited text)."""
         vals = [v for v in (norm(x).split() for x in values) if len(" ".join(v)) >= 3]
         nodes = {self.node_of(query["subject"])}
         if ftype in ENTITY_OBJECT_TYPES:
@@ -125,10 +128,12 @@ class ContextKG:
         if self.kg.key_vec and self.embed_fn is not None:
             qvec = _unit(self.embed_fn([f"{query['subject']} | {query['relation']}"])[0])
         qtok = tokens(query["subject"] + " " + query["relation"])
-        scored = []
+        scored, sources = [], {}
         for g in self.kg.facts:
-            if g["loc"] in exclude_locs:
+            srcs = [x for x in g["sources"] if x["loc"] not in exclude_locs]
+            if not srcs:
                 continue
+            sources[g["id"]] = srcs
             sim = (_dot(qvec, self.kg.key_vec[g["id"]]) if qvec is not None and g["id"] in self.kg.key_vec
                    else jaccard(qtok, tokens(g["subject"] + " " + g["relation"])))
             is_linked = g["id"] in linked
@@ -136,7 +141,19 @@ class ContextKG:
             has_value = len(" ".join(gv)) >= 3 and any(_contains(gv, v) or _contains(v, gv) for v in vals)
             if is_linked or has_value or sim >= sim_threshold:
                 scored.append((sim + (0.5 if is_linked else 0.0) + (0.5 if has_value else 0.0), g["id"]))
-        return [self.kg.facts[j] for _, j in sorted(scored, reverse=True)[:top_k]]
+        return [dict(self.kg.facts[j], sources=sources[j]) for _, j in sorted(scored, reverse=True)[:top_k]]
+
+    def mentions(self, query: dict, ftype: str, exclude_locs: set) -> dict[str, list[str]]:
+        """{entity name: sections it is mentioned in, outside the edited text}."""
+        names = [query["subject"]] + ([query["object"]] if ftype in ENTITY_OBJECT_TYPES else [])
+        out = {}
+        for name in names:
+            node = self.node_of(name)
+            if node:
+                secs = self.kg.node_sections(node, exclude_locs)
+                if secs:
+                    out[name] = secs
+        return out
 
 
 def embed_strings_for_pairs(cands: list[dict]) -> list[str]:

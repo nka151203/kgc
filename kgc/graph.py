@@ -1,11 +1,20 @@
 """
-Document knowledge graph of facts.
+Document knowledge graph of facts, in the style of MiniRAG's heterogeneous
+graph: two kinds of nodes.
 
-Nodes are canonical entity strings (fact subjects, and objects of entity-like
-types). Each fact is an edge subject -relation-> object carrying its type,
-time and provenance (location, section). Aliases are merged by embedding
-similarity when an embedder is available. kgc/compare.py queries it for the
-context of an edit.
+  entity nodes  canonical entity strings (fact subjects, and objects of
+                entity-like types); aliases merged by embedding similarity
+  chunk nodes   the units of the article the facts come from (a paragraph,
+                the infobox, a table), each with its section
+
+  entity -relation-> entity/value   a fact; facts stated identically in
+                                    several chunks are merged into one edge
+                                    that keeps all its sources
+  entity -mentioned_in-> chunk      every chunk (hence section) that mentions
+                                    the entity, so one entity links all the
+                                    sections it is repeated in
+
+kgc/compare.py queries it for the context of an edit.
 """
 from __future__ import annotations
 
@@ -100,6 +109,54 @@ class DocKG:
             for node in (f["subject_node"], f["object_node"]):
                 if node:
                     self.node_facts[node].add(f["id"])
+
+    # ---- merge across sections (MiniRAG-style entity <-> chunk links) ----
+    def merge(self) -> None:
+        """Call after canonicalize. Builds the chunk nodes and entity->chunk links,
+        and merges facts that state the same thing in several chunks into one
+        edge with all its sources. ``self.facts`` becomes the merged facts."""
+        self.chunks: dict[str, dict] = {}                     # loc -> {"section", "kind", "nodes"}
+        self.mentions: dict[str, dict[str, str]] = defaultdict(dict)   # node -> {loc: section}
+        groups: dict[tuple, dict] = {}
+        for f in self.facts:
+            chunk = self.chunks.setdefault(f["loc"], {"section": f["section"], "kind": f["kind"], "nodes": set()})
+            for node in (f["subject_node"], f["object_node"]):
+                if node:
+                    chunk["nodes"].add(node)
+                    self.mentions[node][f["loc"]] = f["section"]
+            key = (f["subject_node"] or norm(f["subject"]), norm(f["relation"]),
+                   f["object_node"] or norm(f["object"]), norm(f.get("time") or ""))
+            src = {"loc": f["loc"], "section": f["section"], "kind": f["kind"], "evidence": f.get("evidence") or ""}
+            g = groups.get(key)
+            if g is None:
+                g = {k: f.get(k) for k in ("subject", "relation", "object", "type", "time",
+                                           "subject_node", "object_node")}
+                g["sources"] = []
+                groups[key] = g
+            if src["loc"] not in {x["loc"] for x in g["sources"]}:
+                g["sources"].append(src)
+        self.n_raw_facts = len(self.facts)
+        self.facts = list(groups.values())
+        self.node_facts = defaultdict(set)
+        for i, g in enumerate(self.facts):
+            g["id"] = i
+            for node in (g["subject_node"], g["object_node"]):
+                if node:
+                    self.node_facts[node].add(i)
+        self.key_vec = {}
+
+    def node_sections(self, node: str, exclude_locs: set = frozenset()) -> list[str]:
+        """Sections the entity is mentioned in (each once, in article order)."""
+        return list(dict.fromkeys(sec for loc, sec in self.mentions.get(node, {}).items()
+                                  if loc not in exclude_locs))
+
+    def stats(self) -> dict:
+        multi = [n for n in self.mentions if len(set(self.mentions[n].values())) >= 2]
+        return {"entity_nodes": len(set(self.alias.values())), "chunk_nodes": len(self.chunks),
+                "mentioned_in_edges": sum(len(v) for v in self.mentions.values()),
+                "raw_facts": self.n_raw_facts, "merged_facts": len(self.facts),
+                "facts_in_several_chunks": sum(1 for g in self.facts if len(g["sources"]) > 1),
+                "entities_in_several_sections": len(multi)}
 
     def embed_keys(self, embed_fn) -> None:
         """Embed 'subject | relation' of every fact (used to rank candidates)."""
