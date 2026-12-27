@@ -31,8 +31,7 @@ _PUNCT = re.compile(r"[^\w\s]", flags=re.UNICODE)
 
 
 def norm(text: str) -> str:
-    text = _CITE.sub(" ", text or "").casefold()
-    text = re.sub(r"(?<=\d)[.,](?=\d{3}\b)", "", text)   # 1.000 / 1,000 -> 1000
+    text = _CITE.sub(" ", text or "").casefold()     # [^N]: the Markdown footnote format of the input
     text = _PUNCT.sub(" ", text)
     return re.sub(r"\s+", " ", text).strip()
 
@@ -69,8 +68,12 @@ def _dot(u, v) -> float:
     return sum(a * b for a, b in zip(u, v)) if u and v else 0.0
 
 
-def _maybe_acronym(name: str) -> bool:
-    return " " not in name and 2 <= len(name) <= 6
+def _initials(a: str, b: str) -> bool:
+    """One name is the initials of the other ("qgp" / "quân giải phóng")."""
+    for x, y in ((a, b), (b, a)):
+        if " " not in x and " " in y and x == "".join(w[0] for w in y.split()):
+            return True
+    return False
 
 
 class DocKG:
@@ -100,8 +103,8 @@ class DocKG:
             toks = {n: set(n.split()) for n in names}
             for i, a in enumerate(names):
                 for b in names[i + 1:]:
-                    # blocking: only names sharing a word, or a possible acronym
-                    if not (toks[a] & toks[b] or _maybe_acronym(a) or _maybe_acronym(b)):
+                    # blocking: only names sharing a word, or initials of each other
+                    if not (toks[a] & toks[b] or _initials(a, b)):
                         continue
                     if _dot(vecs[a], vecs[b]) >= threshold:
                         parent[find(b)] = find(a)
@@ -141,7 +144,7 @@ class DocKG:
             src = {"loc": f["loc"], "section": f["section"], "kind": f["kind"], "evidence": f.get("evidence") or ""}
             g = groups.get(key)
             if g is None:
-                g = {k: f.get(k) for k in ("subject", "relation", "object", "type", "time",
+                g = {k: f.get(k) for k in ("subject", "relation", "object", "value", "type", "time",
                                            "subject_node", "object_node")}
                 g["sources"] = []
                 groups[key] = g

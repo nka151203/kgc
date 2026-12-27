@@ -19,10 +19,11 @@ Per (doc, vk):
                 --label kg: fields resolved against the KG first (same entity
                 node = same; dates / numbers / durations as typed values)
   6. decide   : --label kg (default, kgc/decide.py): the KG settles what it
-                can (entity swapped for another entity of the article, date /
-                number replaced in a tight pair, citation marker removed,
-                candidate not touching the diff -> same) and types the rest
-                (entity type over the article, typed values); only the
+                can (same subject and relation on both sides with an entity of
+                the article swapped for another, or a typed date / number
+                replaced; candidate not touching the diff, or removed fact
+                still stated -> same) and types the rest (entity type over
+                the article, typed values); only the
                 remaining "ambiguous" candidates go to one LLM call per
                 section, with what the KG knows about their values.
                 --label llm (ablation, previous design): one LLM call per
@@ -71,14 +72,14 @@ from kgc.compare import (ContextKG, candidates, edited_values, embed_strings_for
 from kgc.decide import changed_tokens, decide, kg_candidates, kg_note, section_labels  # noqa: E402
 from kgc.evaluate import diagnostics, print_report  # noqa: E402
 from kgc.extract import build_extract_prompt, parse_facts  # noqa: E402
-from kgc.prompts import PAIR_EXTRACT_PROMPT  # noqa: E402
+from kgc.prompts import PAIR_EXTRACT_PROMPT, VALUE_RULES, type_definitions  # noqa: E402
 from kgc.verify import build_verify_prompt, parse_verdicts  # noqa: E402
 
 
-# rules whose conflict type comes from the KG (entity type over the article, typed
-# dates): the LLM judges conflict vs same, the KG keeps the type. A changed number
-# outside a tight pair may be a day, a count or part of a name: the LLM types it
-KG_TYPED_RULES = {"entity_changed", "name_changed", "date_changed", "time_changed"}
+# rules whose conflict type comes from the KG (entity type over the article) or
+# from a typed value (date -> TIME, number -> QUANTITY): the LLM judges conflict
+# vs same, the type stays. Every other rule leaves the type to the LLM.
+KG_TYPED_RULES = {"entity_changed", "date_changed", "number_changed"}
 
 
 class CachedEmbedder:
@@ -139,7 +140,8 @@ def run(args, annotations, doc_keys, titles, out_dir):
     pair_jobs = {}
     for u in with_hunks:
         u["pair_prompt"] = PAIR_EXTRACT_PROMPT.format(title=titles[u["key"][0]], section=u["section"],
-                                                      hunks=u["hunks_text"])
+                                                      hunks=u["hunks_text"], types=type_definitions(),
+                                                      value_rules=VALUE_RULES)
         pair_jobs.setdefault(u["pair_prompt"], None)
     print(f"[prep] {len(units)} changed sections (match types {match_types}), {len(with_hunks)} with hunks; "
           f"context={args.context}: {len(ctx_jobs)} context extraction requests; "

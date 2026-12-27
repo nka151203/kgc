@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from common.llm_json import parse_json_object
-from .prompts import EXTRACT_PROMPT, FACT_TYPES
+from .prompts import EXTRACT_PROMPT, FACT_TYPES, VALUE_RULES, type_definitions
 
 
 def build_extract_prompt(title: str, unit: dict) -> str:
-    return EXTRACT_PROMPT.format(title=title, section=unit["section"], kind=unit["kind"], text=unit["text"])
+    return EXTRACT_PROMPT.format(title=title, section=unit["section"], kind=unit["kind"], text=unit["text"],
+                                 types=type_definitions(), value_rules=VALUE_RULES)
 
 
 def parse_facts(response: str, unit: dict) -> list[dict] | None:
@@ -26,6 +27,7 @@ def parse_facts(response: str, unit: dict) -> list[dict] | None:
             "subject": subj,
             "relation": str(f.get("relation") or "").strip(),
             "object": obj_,
+            "value": (str(f["value"]).strip() if f.get("value") not in (None, "", "null") else None),
             "type": ftype if ftype in FACT_TYPES else "OTHER",
             "time": (str(f["time"]).strip() if f.get("time") not in (None, "", "null") else None),
             "evidence": str(f.get("evidence") or "").strip(),

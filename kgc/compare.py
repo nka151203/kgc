@@ -18,7 +18,8 @@ from __future__ import annotations
 
 from common.llm_json import parse_json_object
 
-from .graph import DocKG, ENTITY_OBJECT_TYPES, _contains, _dot, _maybe_acronym, _unit, jaccard, norm, strings_differ, tokens
+from .graph import DocKG, ENTITY_OBJECT_TYPES, _contains, _dot, _initials, _unit, jaccard, norm, strings_differ, tokens
+from .values import compatible, parse_value
 from .prompts import FACT_TYPES
 
 FIELDS = ("subject", "relation", "object", "time")
@@ -28,8 +29,9 @@ def _fact(x) -> dict | None:
     if not isinstance(x, dict):
         return None
     f = {k: str(x.get(k) or "").strip() for k in ("subject", "relation", "object")}
-    t = x.get("time")
-    f["time"] = str(t).strip() if t not in (None, "", "null") else ""
+    for k in ("time", "value"):
+        v = x.get(k)
+        f[k] = str(v).strip() if v not in (None, "", "null") else ""
     return f if (f["subject"] or f["object"]) else None
 
 
@@ -52,13 +54,13 @@ def parse_pairs(response: str) -> list[dict] | None:
 
 def candidates(pairs: list[dict], max_candidates: int = 12, differ=None) -> list[dict]:
     """Pairs that differ in at least one field, changes first. ``differ(field,
-    old, new)`` decides whether a field changed (default: word level)."""
-    differ = differ or (lambda field, a, b: strings_differ(a, b))
+    old_fact, new_fact)`` decides whether a field changed (default: word level)."""
+    differ = differ or (lambda field, o, n: strings_differ(o[field], n[field]))
     changes, removals, additions = [], [], []
     for p in pairs:
         o, n = p["old"], p["new"]
         if o and n:
-            fields = [f for f in FIELDS if differ(f, o[f], n[f])]
+            fields = [f for f in FIELDS if differ(f, o, n)]
             if fields:
                 changes.append(dict(p, kind="change", fields=fields))
         elif o:
@@ -75,7 +77,7 @@ def table_facts(title: str, unit: dict) -> list[dict]:
         if ": " not in line:
             continue
         key, value = line.split(": ", 1)
-        out.append({"subject": title, "relation": key.strip(), "object": value.strip(), "type": "OTHER",
+        out.append({"subject": title, "relation": key.strip(), "object": value.strip(), "value": None, "type": "OTHER",
                     "time": None, "evidence": line.strip(), "loc": unit["loc"], "para_idx": None,
                     "kind": unit["kind"], "section": unit["section"]})
     return out
@@ -107,7 +109,7 @@ class ContextKG:
         toks = set(key.split())
         best, best_sim = None, self.alias_threshold
         for n in self.names:          # same blocking as DocKG.canonicalize
-            if not (toks & set(n.split()) or _maybe_acronym(n) or _maybe_acronym(key)):
+            if not (toks & set(n.split()) or _initials(n, key)):
                 continue
             sim = _dot(vec, self.name_vec[n])
             if sim >= best_sim:
@@ -116,10 +118,12 @@ class ContextKG:
 
     def related(self, query: dict, ftype: str, exclude_locs: set, top_k: int = 3,
                 sim_threshold: float = 0.5, values: tuple = ()) -> list[dict]:
-        """Facts elsewhere in the article about the same thing as ``query``, or
-        stating one of ``values`` (the edited values, old and new). Each returned
-        fact carries its sources outside ``exclude_locs`` (the edited text)."""
-        vals = [v for v in (norm(x).split() for x in values) if len(" ".join(v)) >= 3]
+        """Facts elsewhere in the article about the same thing as ``query``: linked
+        to one of its entity nodes, or stating one of the edited typed ``values``
+        (old or new), or with a similar subject+relation. Ranked by (linked, same
+        value, similarity). Each returned fact carries its sources outside
+        ``exclude_locs`` (the edited text)."""
+        vals = [v for v in (parse_value(x) for x in values) if v]
         nodes = {self.node_of(query["subject"])}
         if ftype in ENTITY_OBJECT_TYPES:
             nodes.add(self.node_of(query["object"]))
@@ -139,10 +143,10 @@ class ContextKG:
             sim = (_dot(qvec, self.kg.key_vec[g["id"]]) if qvec is not None and g["id"] in self.kg.key_vec
                    else jaccard(qtok, tokens(g["subject"] + " " + g["relation"])))
             is_linked = g["id"] in linked
-            gv = norm(g["object"]).split()
-            has_value = len(" ".join(gv)) >= 3 and any(_contains(gv, v) or _contains(v, gv) for v in vals)
+            gvals = [v for v in (parse_value(g.get("value")), parse_value(g.get("time"))) if v]
+            has_value = any(compatible(a, b) for a in gvals for b in vals)
             if is_linked or has_value or sim >= sim_threshold:
-                scored.append((sim + (0.5 if is_linked else 0.0) + (0.5 if has_value else 0.0), g["id"]))
+                scored.append(((is_linked, has_value, sim), g["id"]))
         return [dict(self.kg.facts[j], sources=sources[j]) for _, j in sorted(scored, reverse=True)[:top_k]]
 
     def entities_in(self, toks: list[str]) -> list[tuple[int, int, str]]:
@@ -151,7 +155,7 @@ class ContextKG:
         found = []
         for name, node in self.kg.alias.items():
             nt = name.split()
-            if len(name) < 3 or len(nt) > len(toks):
+            if not nt or len(nt) > len(toks):
                 continue
             for i in range(len(toks) - len(nt) + 1):
                 if toks[i:i + len(nt)] == nt:
@@ -163,15 +167,20 @@ class ContextKG:
                 out.append((i, j, node))
         return out
 
-    def value_places(self, value: str, exclude_locs: set) -> list[str]:
-        """Sections (outside the edited text) whose facts state ``value``
-        (canonical, date-compatible)."""
-        from .values import contains_value
-        if len(norm(value)) < 2:
+    def value_places(self, fact: dict, field: str, exclude_locs: set) -> list[str]:
+        """Sections (outside the edited text) whose facts state the same value as
+        ``fact[field]``: a compatible typed value, else the same words."""
+        typed = parse_value(fact.get("value")) if field == "object" else parse_value(fact.get(field))
+        words = norm(fact.get(field, "")).split()
+        if typed is None and not words:
             return []
         secs = []
         for g in self.kg.facts:
-            if contains_value(g["object"], value) or contains_value(g["subject"], value):
+            if typed is not None:
+                same = any(compatible(typed, parse_value(g.get(k))) for k in ("value", "time"))
+            else:
+                same = any(_contains(norm(g[k]).split(), words) for k in ("subject", "object"))
+            if same:
                 secs += [x["section"] for x in g["sources"] if x["loc"] not in exclude_locs]
         return list(dict.fromkeys(secs))
 
@@ -198,17 +207,16 @@ def embed_strings_for_pairs(cands: list[dict]) -> list[str]:
     return [s for s in out if s]
 
 
-def edited_values(c: dict, window: int = 2) -> tuple:
-    """Values the edit touched, on both sides: each changed field's full value and,
-    inside it, the changed words with up to ``window`` preceding words
-    ("8 tháng 5 - 15 tháng 7" -> also "15 tháng 7"). Whole claim if removed/added."""
-    import difflib
+def edited_values(c: dict) -> tuple:
+    """Typed values the edit touched, on both sides (object value, time)."""
     fields = c["fields"] or ["object"]
-    out = [c[side][k] for side in ("old", "new") if c[side] for k in fields if c[side].get(k)]
-    if c["old"] and c["new"]:
-        for k in fields:
-            ta, tb = norm(c["old"][k]).split(), norm(c["new"][k]).split()
-            for op, i1, i2, j1, j2 in difflib.SequenceMatcher(a=ta, b=tb, autojunk=False).get_opcodes():
-                if op != "equal":
-                    out += [" ".join(ta[max(0, i1 - window):i2]), " ".join(tb[max(0, j1 - window):j2])]
-    return tuple(dict.fromkeys(v for v in out if v))
+    out = []
+    for side in ("old", "new"):
+        f = c.get(side)
+        if not f:
+            continue
+        if "object" in fields and f.get("value"):
+            out.append(f["value"])
+        if f.get("time") and ("time" in fields or not c["fields"]):
+            out.append(f["time"])
+    return tuple(dict.fromkeys(out))

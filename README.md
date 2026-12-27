@@ -163,29 +163,29 @@ Toàn bộ dữ liệu: 538 section có thay đổi, 535 request (3 section khô
 1. **Ghép section** (`common/sections.py`, mục trên): các section có thay đổi của vk, mỗi section kèm section trước đó.
 2. **Diff câu** (`common/diff.py`): các *hunk* (câu cũ, câu mới) kèm danh sách từ bị đổi, giống hệt baseline diff + LLM. Không còn hunk → `NO_CHANGE`.
 3. **KG của bài gốc** (`--context`), dựng một lần cho mỗi bài:
-   - `full` (mặc định): trích fact từ mọi đơn vị của `v0` (đoạn văn, infobox, bảng), mỗi đơn vị 1 request, có cache;
+   - `full` (mặc định): trích fact từ mọi đơn vị của `v0` (đoạn văn, infobox, bảng), mỗi đơn vị 1 request, có cache. Loại fact được định nghĩa bằng chính taxonomy (`common/labels.py`); mỗi fact có thêm giá trị chuẩn hóa (`value`) và thời gian chuẩn hóa (`time`);
    - `tables`: chỉ fact của infobox và bảng, đổi bằng luật, không tốn request;
    - `none`: không có ngữ cảnh.
 
    Đồ thị có hai loại node, theo kiểu MiniRAG (`kgc/graph.py`):
-   - **node thực thể**: tên đã chuẩn hóa, các tên gọi khác được gộp bằng embedding;
+   - **node thực thể**: tên đã chuẩn hóa, các tên gọi khác được gộp bằng embedding (chỉ so các cặp tên có chung từ hoặc là chữ viết tắt của nhau); mỗi node mang loại theo vai trò của nó trong các fact của cả bài;
    - **node chunk**: đơn vị chứa fact (đoạn văn, infobox, bảng), kèm tên section.
 
    Cạnh *mentioned_in* nối thực thể với mọi chunk nhắc đến nó, nên một thực thể nối được tất cả các section nhắc lại nó. Cạnh fact `thực thể —quan hệ→ giá trị` được **gộp giữa các section**: cùng (thực thể, quan hệ, giá trị, thời gian) thì thành một cạnh, giữ danh sách nguồn (section, câu gốc).
 4. **Trích cặp fact:** mỗi section tốn 1 request. LLM đọc các hunk và trả về các cặp `(fact cũ, fact mới)` về cùng một chi tiết, nên hai fact của một cặp thẳng hàng ngay từ đầu.
 5. **So mọi trường** của cặp: `subject`, `relation`, `object`, `time`.
    - có trường khác → ứng viên *change*; chỉ có fact cũ → *removal*; chỉ có fact mới → *addition*; không có ứng viên → `NO_CHANGE`, không gọi LLM.
-   - Với `--label kg`, một trường chỉ bị coi là khác **sau khi KG giải quyết**: hai tên cùng một node thực thể (đã gộp tên gọi khác) là giống nhau; ngày, số, khoảng thời gian được so như **giá trị có kiểu** (`kgc/values.py`): `"15/7/1968"` = `"15 tháng 7 năm 1968"`, `"6h"` = `"6 giờ"`, `"năm 1968"` tương thích với `"tháng 7 năm 1968"`. Một fact bị xóa và một fact được thêm về cùng thực thể được ghép lại thành một *change*.
-6. **Quyết định nhãn bằng KG** (`--label kg`, mặc định; `kgc/decide.py`). Mỗi ứng viên:
+   - Với `--label kg`, một trường chỉ bị coi là khác **sau khi KG giải quyết**: hai tên cùng một node thực thể (đã gộp tên gọi khác) là giống nhau; ngày, giờ, khoảng thời gian và số được so theo **giá trị chuẩn hóa** mà bước trích ghi ra (`kgc/values.py`: ngày `YYYY-MM-DD` với phần chưa biết là `X`, khoảng thời gian theo ISO 8601, số dạng thuần), nên `"1968-07-15"` và `"1968-XX-XX"` tương thích. Một fact bị xóa và một fact được thêm có cùng chủ thể (node) và cùng quan hệ được ghép thành một *change*.
+6. **Quyết định nhãn bằng KG** (`--label kg`, mặc định; `kgc/decide.py`). Không có luật riêng cho ngôn ngữ, lĩnh vực hay dataset; tri thức về nhãn chỉ là ánh xạ của taxonomy (ngày → TIME, số → QUANTITY, người/địa điểm → PERSON/LOCATION). Mỗi ứng viên:
    - **neo vào diff**: từ bị đổi theo diff phải nằm trong giá trị bị đổi của ứng viên, nếu không thì là nhiễu của bước trích → `same`; độ chồng lấn dùng để xếp hạng;
-   - **loại lấy từ KG**, không từ một câu: chỗ đổi nằm trong một thực thể của bài → loại của thực thể đó theo các fact của cả bài (PERSON/LOCATION); tên mà KG chưa có loại → danh từ đầu tên (`"Sư đoàn 304"` → PERSON, `"Đồi C2"` → LOCATION, nên số trong tên không bị coi là QUANTITY); ngày hoặc khoảng thời gian → TIME; số → QUANTITY; chỉ đổi quan hệ → EVENT;
-   - **luật quyết định chắc chắn** (không gọi LLM): thực thể bị thay bằng một thực thể khác của bài; ngày/số bị thay bằng giá trị không tương thích trong một cặp *khít* (phần còn lại của hai giá trị giống nhau, số phải đi kèm từ như `"1.200 lính"`); citation `[^N]` bị xóa; fact "bị xóa" nhưng vẫn còn trong section mới → `same`;
-   - còn lại là **mơ hồ** → 1 request/section cho các ứng viên mơ hồ. LLM nhận hunk, định nghĩa nhãn, ứng viên, ngữ cảnh KG và **ghi chú KG** về giá trị cũ và mới (là thực thể loại gì, được nhắc ở những section nào, hay không xuất hiện ở đâu khác trong bài gốc). LLM chỉ phán `conflict`/`removed`/`same`; nếu loại đã do KG xác định (thực thể, ngày, số) thì giữ loại của KG.
+   - **loại**: chỗ đổi nằm trong một thực thể của bài → loại của thực thể đó theo các fact của cả bài (PERSON/LOCATION); giá trị ngày → TIME; số → QUANTITY; khoảng thời gian thuộc cả TIME lẫn QUANTITY trong taxonomy nên để LLM chọn; còn lại dùng loại do bước trích gán hoặc để LLM chọn;
+   - **luật quyết định chắc chắn** (không gọi LLM), chỉ khi hai fact cùng chủ thể và cùng quan hệ: thực thể bị thay bằng một thực thể khác của bài, hoặc ngày/số bị thay bằng giá trị không tương thích → `conflict`; fact "bị xóa" nhưng vẫn còn trong section mới → `same`;
+   - còn lại là **mơ hồ** → 1 request/section cho các ứng viên mơ hồ. LLM nhận hunk, định nghĩa nhãn, ứng viên, ngữ cảnh KG và **ghi chú KG** về giá trị cũ và mới (là thực thể loại gì, được nhắc ở những section nào, hay không xuất hiện ở đâu khác trong bài gốc). LLM phán `conflict`/`removed`/`same`; nếu loại đã do KG hoặc giá trị chuẩn hóa xác định thì giữ loại đó.
 
    `--label llm` (ablation, thiết kế trước): LLM xác minh và gán loại cho mọi ứng viên, KG chỉ làm ngữ cảnh.
 7. **Ngữ cảnh từ KG** cho các ứng viên gửi LLM, bỏ qua các chunk chứa câu bị sửa:
    - các **section** khác có nhắc đến thực thể của ứng viên (qua cạnh *mentioned_in*);
-   - tối đa `--top-k` (3) **fact** mà chung node thực thể, **hoặc** chứa giá trị bị sửa, **hoặc** có `subject | relation` gần giống. Mỗi fact hiện kèm số nơi nhắc, các section và câu gốc.
+   - tối đa `--top-k` (3) **fact** mà chung node thực thể, **hoặc** có giá trị chuẩn hóa tương thích với giá trị bị sửa, **hoặc** có `subject | relation` gần giống (≥ `--sim-threshold`); xếp theo thứ tự đó. Mỗi fact hiện kèm số nơi nhắc, các section và câu gốc.
 8. **Nhãn của section**, xếp hạng theo độ chồng lấn với diff, quyết định chắc chắn đứng trước: `conflict` → `{TYPE}_CONFLICT`, `removed` → `INFO_LOSS`; không có → `NO_CHANGE`. `--single-label` chỉ giữ nhãn đứng đầu. Sau đó chiếu xuống đoạn như WikiSTAR.
 
 **Một nhãn mỗi section** (`--single-label`, cả ba phương pháp): HKGC gán đúng một nhãn cho mỗi đoạn, nên một phương pháp trả 2–5 nhãn sẽ bị tính thêm false positive. Cờ này giữ một nhãn: WikiSTAR và diff + LLM giữ nhãn đầu tiên trong câu trả lời của model; KGC giữ nhãn xếp hạng cao nhất. Đây là quy tắc dựa vào hiểu biết về dữ liệu, nên báo cáo cả hai chế độ.
