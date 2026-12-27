@@ -77,3 +77,15 @@ CLAIM_TEMPLATE = """Claim {id} ({type}; {kind}):
    related facts elsewhere in the article:
 {context}
 """
+
+# --label kg: only the candidates the KG rules could not settle reach the LLM,
+# each with what the KG knows about its old and new values.
+KG_CLAIM_TEMPLATE = """Claim {id} ({type}; {kind}):
+   original: {old}
+   revised:  {new}
+   differs in: {fields}
+   knowledge graph: {note}
+   where the article mentions it elsewhere: {mentions}
+   related facts elsewhere in the article:
+{context}
+"""

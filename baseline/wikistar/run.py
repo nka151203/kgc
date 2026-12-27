@@ -160,7 +160,8 @@ def print_report(report: dict) -> None:
     print(f"llm={run.get('llm_model')}  embedding={run.get('embedding_model')}  versions={run.get('versions')}  "
           f"docs={run.get('docs')}  sections_sent={run.get('sections_sent')}")
     print(f"match_types={run.get('match_types')}  parse_failures={run.get('parse_failures')}  "
-          f"request_failures={run.get('request_failures')}  lenient_parse={run.get('lenient_parse')}")
+          f"request_failures={run.get('request_failures')}  lenient_parse={run.get('lenient_parse')}  "
+          f"single_label={run.get('single_label', False)}")
     print_standard_report(report)
     print_llm_usage(report.get("llm_usage"))
 
@@ -173,6 +174,9 @@ def main():
     ap.add_argument("--data", type=Path, default=CDC_DIR / "dataset" / "data")
     ap.add_argument("--versions", nargs="+", default=["v1", "v2", "v3"])
     ap.add_argument("--out", type=Path, default=CDC_DIR / "result" / "wikistar")
+    ap.add_argument("--single-label", action="store_true",
+                    help="keep one label per section (the first in the model's answer); prompts unchanged, "
+                         "outputs in <model>/single_label/")
     ap.add_argument("--env", type=Path, default=CDC_DIR / ".env")
     ap.add_argument("--workers", type=int, default=4, help="parallel LLM requests")
     ap.add_argument("--limit-docs", type=int, default=None)
@@ -276,13 +280,18 @@ def main():
                 n_parse_fail += 1
         r["Labels"] = parsed["Labels"] if parsed else None
         r["Explanations"] = parsed["Explanation"] if parsed else None
-        names = {num_to_name[n] for n in parsed["Labels"]} if parsed else {NO_CHANGE}
+        ordered = list(dict.fromkeys(num_to_name[n] for n in parsed["Labels"])) if parsed else [NO_CHANGE]
         # Label 11 must be used alone per the template; if mixed, the other labels win.
-        if len(names) > 1:
-            names.discard(NO_CHANGE)
+        if len(ordered) > 1:
+            ordered = [x for x in ordered if x != NO_CHANGE]
+        if args.single_label:          # one label per section: the first one the model gave
+            ordered = ordered[:1]
+        names = set(ordered)
         pred_by_unit[(r["doc_key"], r["version"], r["Section"])] = names
 
-    with (out_dir / "predictions.jsonl").open("w", encoding="utf-8") as f:
+    run_dir = out_dir / "single_label" if args.single_label else out_dir   # the LLM cache stays in out_dir
+    run_dir.mkdir(parents=True, exist_ok=True)
+    with (run_dir / "predictions.jsonl").open("w", encoding="utf-8") as f:
         for r in all_rows:
             keep = {k: r.get(k) for k in ("doc_key", "version", "Section", "Flexible_Match_Type",
                                           "Flexible_Previous_Section", "Flexible_Previous_Revision_ID",
@@ -296,7 +305,7 @@ def main():
 
     # ---- paragraph-level predictions and the standard HKGC evaluation ----
     para_preds = project_to_paragraphs(annotations, pred_by_unit, sections)
-    with (out_dir / "paragraph_predictions.jsonl").open("w", encoding="utf-8") as f:
+    with (run_dir / "paragraph_predictions.jsonl").open("w", encoding="utf-8") as f:
         for (d, v, p), labs in sorted(para_preds.items()):
             f.write(json.dumps({"doc_key": d, "version": v, "paragraph_idx": p, "pred": sorted(labs)},
                                ensure_ascii=False) + "\n")
@@ -305,14 +314,14 @@ def main():
         "llm_model": os.environ.get("LLM_MODEL_NAME"), "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME"),
         "versions": args.versions, "docs": len(doc_keys), "sections_sent": len(all_rows),
         "match_types": dict(match_stats), "parse_failures": n_parse_fail, "request_failures": n_request_fail,
-        "lenient_parse": args.lenient_parse, "title_threshold": args.title_threshold,
+        "lenient_parse": args.lenient_parse, "single_label": args.single_label, "title_threshold": args.title_threshold,
         "content_threshold": args.content_threshold, "lookback": args.lookback,
     }
     report["llm_usage"] = llm.usage.to_dict()
-    (out_dir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    (run_dir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print_report(report)
-    print(f"\nresults: {out_dir}")
+    print(f"\nresults: {run_dir}")
 
 
 if __name__ == "__main__":

@@ -15,14 +15,22 @@ Per (doc, vk):
   4. pairs    : one LLM call per changed section extracts aligned
                 (old fact, new fact) pairs from the hunks
   5. compare  : every field compared (subject, relation, object, time) ->
-                change / removal / addition candidates; none -> NO_CHANGE
-  6. verify   : one LLM call per section with candidates: the hunks, the label
-                definitions, the candidates and, for each, the related facts the
-                KG holds elsewhere in the article -> conflict (+ type) / removed
-                / same
-  7. predict  : conflict -> {TYPE}_CONFLICT; else removed -> INFO_LOSS; else
-                NO_CHANGE; section labels -> paragraphs with WikiSTAR's
-                projection (unchanged paragraph -> NONE, NO_CHANGE -> PARAPHRASE)
+                change / removal / addition candidates; none -> NO_CHANGE.
+                --label kg: fields resolved against the KG first (same entity
+                node = same; dates / numbers / durations as typed values)
+  6. decide   : --label kg (default, kgc/decide.py): the KG settles what it
+                can (entity swapped for another entity of the article, date /
+                number replaced in a tight pair, citation marker removed,
+                candidate not touching the diff -> same) and types the rest
+                (entity type over the article, typed values); only the
+                remaining "ambiguous" candidates go to one LLM call per
+                section, with what the KG knows about their values.
+                --label llm (ablation, previous design): one LLM call per
+                section verifies and types every candidate
+  7. predict  : ranked labels per section (diff overlap, rule-certain first);
+                --single-label keeps the top one; section labels ->
+                paragraphs with WikiSTAR's projection (unchanged paragraph ->
+                NONE, NO_CHANGE -> PARAPHRASE)
 
 LLM requests and tokens are counted by common/llm.py (embedding requests are not).
 
@@ -30,10 +38,13 @@ Usage
   python CDC/kgc/run.py --dry-run           # request estimate per step, no API
   python CDC/kgc/run.py --limit-docs 2      # quick check
   python CDC/kgc/run.py                     # all 65 articles, v1 v2 v3
-  python CDC/kgc/run.py --context none      # ablation: no KG context
-  python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/metrics.json
+  python CDC/kgc/run.py --single-label      # one label per section
+  python CDC/kgc/run.py --context none      # ablation: no KG (rules on typed values only)
+  python CDC/kgc/run.py --label llm         # ablation: the LLM decides every candidate
+  python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg_full/metrics.json
 
-Outputs and the LLM cache go to CDC/result/kgc/<model>/.
+The LLM cache is CDC/result/kgc/<model>/llm_cache.jsonl (shared by every
+configuration); outputs go to CDC/result/kgc/<model>/<label>_<context>[_single]/.
 """
 from __future__ import annotations
 
@@ -57,10 +68,17 @@ from common.data import load_annotations, v0_units  # noqa: E402
 from common.sections import NO_CHANGE, paragraph_section, project_to_paragraphs, section_pairs  # noqa: E402
 from kgc.compare import (ContextKG, candidates, edited_values, embed_strings_for_pairs,  # noqa: E402
                          parse_pairs, table_facts)
+from kgc.decide import changed_tokens, decide, kg_candidates, kg_note, section_labels  # noqa: E402
 from kgc.evaluate import diagnostics, print_report  # noqa: E402
 from kgc.extract import build_extract_prompt, parse_facts  # noqa: E402
 from kgc.prompts import PAIR_EXTRACT_PROMPT  # noqa: E402
 from kgc.verify import build_verify_prompt, parse_verdicts  # noqa: E402
+
+
+# rules whose conflict type comes from the KG (entity type over the article, typed
+# dates): the LLM judges conflict vs same, the KG keeps the type. A changed number
+# outside a tight pair may be a day, a count or part of a name: the LLM types it
+KG_TYPED_RULES = {"entity_changed", "name_changed", "date_changed", "time_changed"}
 
 
 class CachedEmbedder:
@@ -139,7 +157,9 @@ def run(args, annotations, doc_keys, titles, out_dir):
               f"{len(with_hunks)} requests. Prompts: {out_dir / 'prompts.jsonl'}")
         return
 
-    llm = ChatLLM(out_dir / "llm_cache.jsonl")
+    llm = ChatLLM(out_dir / "llm_cache.jsonl")       # one cache per model, shared by every configuration
+    run_dir = out_dir / f"{args.label}_{args.context}{'_single' if args.single_label else ''}"
+    run_dir.mkdir(parents=True, exist_ok=True)
     n_request_fail = n_extract_fail = 0
 
     # ---- 3. context KG per document ----
@@ -178,71 +198,113 @@ def run(args, annotations, doc_keys, titles, out_dir):
             if pairs is None:
                 n_extract_fail += 1
         u["extract_failed"] = pairs is None
-        u["candidates"] = candidates(pairs or [], args.max_candidates)
+        if args.label == "kg":    # fields resolved against the KG (entity nodes, typed values)
+            u["candidates"] = kg_candidates(pairs or [], ctx_kg.get(u["key"][0]), args.max_candidates)
+        else:
+            u["candidates"] = candidates(pairs or [], args.max_candidates)
     if kg_embed is not None:   # warm the cache in large batches
         kg_embed([s for u in with_hunks for s in embed_strings_for_pairs(u["candidates"])])
 
-    # ---- 5. KG context for each candidate + verification ----
+    def edited_locs(u):
+        """v0 units holding a changed sentence: the edit itself is not context."""
+        old_sents = [s for h in u["hunks"] for s in split_sentences(h["old"])]
+        return {x["loc"] for x in ctx_units[u["key"][0]] if any(s in x["text"] for s in old_sents)}
+
+    def kg_context(u, c, exclude):
+        d = u["key"][0]
+        found, seen, ment = [], set(), {}
+        if d in ctx_kg:
+            for side in ("old", "new"):
+                if c[side]:
+                    for name, secs in ctx_kg[d].mentions(c[side], c["type"], exclude).items():
+                        ment.setdefault(name, secs)
+            for side in ("old", "new"):
+                if c[side]:
+                    for g in ctx_kg[d].related(c[side], c["type"], exclude, args.top_k, args.sim_threshold,
+                                               edited_values(c)):
+                        if g["id"] not in seen:
+                            seen.add(g["id"])
+                            found.append(g)
+        return found[:args.top_k], ment
+
+    # ---- 5. decisions: KG rules (--label kg) and LLM verification ----
     verify_jobs = []
     for u in with_hunks:
         if not u["candidates"]:
             continue
         d = u["key"][0]
-        # the edited text itself is not context: skip the v0 units holding a changed sentence
-        old_sents = [s for h in u["hunks"] for s in split_sentences(h["old"])]
-        exclude = {x["loc"] for x in ctx_units[d] if any(s in x["text"] for s in old_sents)}
-        context, mentions = [], []
-        for c in u["candidates"]:
-            found, seen, ment = [], set(), {}
-            if d in ctx_kg:
-                for side in ("old", "new"):
-                    if c[side]:
-                        for name, secs in ctx_kg[d].mentions(c[side], c["type"], exclude).items():
-                            ment.setdefault(name, secs)
-                for side in ("old", "new"):
-                    if c[side]:
-                        for g in ctx_kg[d].related(c[side], c["type"], exclude, args.top_k, args.sim_threshold,
-                                                   edited_values(c)):
-                            if g["id"] not in seen:
-                                seen.add(g["id"])
-                                found.append(g)
-            c["context"], c["mentions"] = found[:args.top_k], ment
+        exclude = edited_locs(u)
+        if args.label == "kg":
+            chg_old, chg_new = changed_tokens(u["hunks"])
+            for c in u["candidates"]:
+                dec = decide(c, ctx_kg.get(d), chg_old, chg_new, u["old"], u["new"])
+                c["extracted_type"] = c["type"]
+                c.update(dec, type=dec["type"] or c["type"])   # KG type when the rules give one
+            ask = [c for c in u["candidates"] if c["verdict"] == "ambiguous"]
+        else:
+            ask = u["candidates"]
+        if not ask:
+            continue
+        context, mentions, notes = [], [], []
+        for c in ask:
+            c["context"], c["mentions"] = kg_context(u, c, exclude)
             context.append(c["context"])
-            mentions.append(ment)
-        verify_jobs.append((u, build_verify_prompt(titles[d], u["section"], u["hunks_text"], u["candidates"],
-                                                   context, mentions)))
-    print(f"[kg] {len(verify_jobs)} of {len(units)} changed sections have candidates -> verification")
-    raw = run_pool(lambda job: llm.complete(job[1]), verify_jobs, args.workers, "verify")
+            mentions.append(c["mentions"])
+            if args.label == "kg":
+                c["kg_note"] = kg_note(c, ctx_kg.get(d), exclude)
+                notes.append(c["kg_note"])
+        verify_jobs.append((u, ask, build_verify_prompt(titles[d], u["section"], u["hunks_text"], ask, context,
+                                                        mentions, notes if args.label == "kg" else None)))
+    print(f"[decide] {len(verify_jobs)} of {len(units)} changed sections go to LLM verification "
+          f"(label={args.label})")
+    raw = run_pool(lambda job: llm.complete(job[2]), verify_jobs, args.workers, "verify")
     n_verify_fail = 0
-    for (u, _), res in zip(verify_jobs, raw):
+    for (u, ask, _), res in zip(verify_jobs, raw):
+        verdicts = None
         if isinstance(res, Exception):
             n_request_fail += 1
-            continue
-        verdicts = parse_verdicts(res[0], u["candidates"])
-        if verdicts is None:
-            n_verify_fail += 1
-            continue
-        for c, vd in zip(u["candidates"], verdicts):
-            c.update(vd)
+        else:
+            verdicts = parse_verdicts(res[0], ask)
+            if verdicts is None:
+                n_verify_fail += 1
+        for k, c in enumerate(ask):
+            if args.label == "kg":
+                c["asked_llm"] = True
+                kg_type = c["type"]
+                vd = verdicts[k] if verdicts else {"verdict": "same", "type": None, "reason": "verification failed"}
+                c.update(vd)
+                if c["verdict"] == "conflict" and (c["rule"] in KG_TYPED_RULES or not c["type"]):
+                    c["type"] = kg_type          # the KG types the value; the LLM only judges it
+                if c["verdict"] == "untyped":
+                    c["verdict"], c["type"] = "conflict", kg_type
+            elif verdicts:
+                c.update(verdicts[k])
 
     # ---- 6. section labels -> paragraphs (WikiSTAR's projection) ----
     pred_by_section, records = {}, []
-    with (out_dir / "predictions.jsonl").open("w", encoding="utf-8") as f:
+    with (run_dir / "predictions.jsonl").open("w", encoding="utf-8") as f:
         for u in units:
             cands = u.get("candidates", [])
-            types = {f"{c['type']}_CONFLICT" for c in cands if c.get("verdict") == "conflict" and c.get("type")}
-            if types:
-                labs = types
-            elif any(c.get("verdict") == "removed" for c in cands):
-                labs = {"INFO_LOSS"}
+            if args.label == "kg":
+                ranked = section_labels(cands)
             else:
-                labs = {NO_CHANGE}
+                ranked = list(dict.fromkeys(f"{c['type']}_CONFLICT" for c in cands
+                                            if c.get("verdict") == "conflict" and c.get("type")))
+                if not ranked and any(c.get("verdict") == "removed" for c in cands):
+                    ranked = ["INFO_LOSS"]
+            if args.single_label:
+                ranked = ranked[:1]
+            labs = set(ranked) or {NO_CHANGE}
             pred_by_section[u["key"]] = labs
-            rec = {"key": u["key"], "pred": sorted(labs), "match_type": u["match_type"], "hunks": u["hunks"],
-                   "extract_failed": u.get("extract_failed", False),
+            rec = {"key": u["key"], "pred": ranked or [NO_CHANGE], "match_type": u["match_type"],
+                   "hunks": u["hunks"], "extract_failed": u.get("extract_failed", False),
                    "candidates": [{"kind": c["kind"], "type": c["type"], "fields": c["fields"],
                                    "old": c["old"], "new": c["new"], "verdict": c.get("verdict"),
                                    "verdict_type": c.get("type") if c.get("verdict") == "conflict" else None,
+                                   "extracted_type": c.get("extracted_type"),
+                                   "rule": c.get("rule"), "certain": c.get("certain"), "touch": c.get("touch"),
+                                   "asked_llm": c.get("asked_llm", args.label == "llm" and "verdict" in c),
+                                   "kg_note": c.get("kg_note"), "paired_from": c.get("paired_from"),
                                    "reason": c.get("reason"), "n_context": len(c.get("context", [])),
                                    "mentions": c.get("mentions", {}),
                                    "context": [{"subject": g["subject"], "relation": g["relation"],
@@ -255,7 +317,7 @@ def run(args, annotations, doc_keys, titles, out_dir):
                                 ("match_type", "pred", "hunks", "extract_failed", "candidates")}},
                                ensure_ascii=False) + "\n")
     para_preds = project_to_paragraphs(annotations, pred_by_section, sections)
-    with (out_dir / "paragraph_predictions.jsonl").open("w", encoding="utf-8") as f:
+    with (run_dir / "paragraph_predictions.jsonl").open("w", encoding="utf-8") as f:
         for (d, v, p), labs in sorted(para_preds.items()):
             f.write(json.dumps({"doc_key": d, "version": v, "paragraph_idx": p, "pred": sorted(labs)},
                                ensure_ascii=False) + "\n")
@@ -268,7 +330,8 @@ def run(args, annotations, doc_keys, titles, out_dir):
     report["run"] = {
         "llm_model": os.environ.get("LLM_MODEL_NAME"),
         "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME") if embedder else None,
-        "versions": args.versions, "docs": len(doc_keys), "context": args.context,
+        "versions": args.versions, "docs": len(doc_keys), "context": args.context, "label": args.label,
+        "single_label": args.single_label,
         "changed_sections": len(units), "match_types": match_types, "context_requests": len(ctx_jobs),
         "pair_requests": len(pair_jobs), "verify_requests": len(verify_jobs),
         "context_facts": sum(len(v) for v in ctx_facts.values()),
@@ -277,14 +340,14 @@ def run(args, annotations, doc_keys, titles, out_dir):
                  "facts_in_several_chunks", "entities_in_several_sections")} if ctx_kg else None),
         "extraction_parse_failures": n_extract_fail, "verify_parse_failures": n_verify_fail,
         "request_failures": n_request_fail,
-        "params": {k: getattr(args, k) for k in ("context", "max_candidates", "top_k", "sim_threshold",
+        "params": {k: getattr(args, k) for k in ("label", "single_label", "context", "max_candidates", "top_k", "sim_threshold",
                                                  "alias_threshold", "no_embed", "title_threshold",
                                                  "content_threshold", "lookback")},
     }
     report["llm_usage"] = llm.usage.to_dict()
-    (out_dir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    (run_dir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print_report(report)
-    print(f"\nresults: {out_dir}")
+    print(f"\nresults: {run_dir}")
 
 
 def main():
@@ -297,6 +360,11 @@ def main():
     ap.add_argument("--limit-docs", type=int, default=None)
     ap.add_argument("--context", choices=["full", "tables", "none"], default="full",
                     help="KG context from every unit of v0 (LLM), from its tables only (rules), or none")
+    ap.add_argument("--label", choices=["kg", "llm"], default="kg",
+                    help="kg: labels from KG rules, the LLM only settles what they cannot; "
+                         "llm: the LLM verifies and types every candidate (previous design, ablation)")
+    ap.add_argument("--single-label", action="store_true",
+                    help="keep one label per section: the top-ranked one (same rule as the baselines' flag)")
     ap.add_argument("--max-candidates", type=int, default=12, help="claims sent to the verifier per paragraph")
     ap.add_argument("--top-k", type=int, default=3, help="related KG facts shown per claim")
     ap.add_argument("--sim-threshold", type=float, default=0.5,

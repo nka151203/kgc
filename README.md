@@ -75,6 +75,7 @@ Các tuỳ chọn hay dùng:
 | `--workers` | `4` | số request LLM song song |
 | `--limit-docs N` | — | chỉ chạy N bài đầu |
 | `--dry-run` | tắt | dựng prompt, ghi `prompts.jsonl`, không gọi LLM |
+| `--single-label` | tắt | mỗi section chỉ giữ nhãn đầu tiên trong câu trả lời của model (prompt không đổi); kết quả ghi vào `<model>/single_label/` |
 | `--lenient-parse` | tắt | parse lại theo khối `{...}` cuối nếu parser WikiSTAR thất bại (**lệch khỏi WikiSTAR**, chỉ dùng để so sánh) |
 | `--title-threshold` / `--content-threshold` / `--lookback` | `0.8` / `0.99` / `1000` | ngưỡng linking của WikiSTAR |
 
@@ -147,6 +148,7 @@ Cho mỗi section có thay đổi của mỗi cặp `(v0, vk)`:
 python CDC/baseline/diff_llm/run.py --dry-run
 python CDC/baseline/diff_llm/run.py --limit-docs 2
 python CDC/baseline/diff_llm/run.py
+python CDC/baseline/diff_llm/run.py --single-label   # một nhãn mỗi section, ghi vào <model>/single_label/
 python CDC/baseline/diff_llm/run.py --eval-only CDC/result/diff_llm/<model>/metrics.json
 ```
 
@@ -154,7 +156,7 @@ Toàn bộ dữ liệu: 538 section có thay đổi, 535 request (3 section khô
 
 ## KGC: phát hiện xung đột bằng KG của fact
 
-`kgc/run.py` nhận cùng đầu vào với WikiSTAR (`v0` và `vk`), dùng cùng bước ghép section, dự đoán cùng nhãn và được chấm bằng cùng bộ chấm. Kết quả và cache LLM ghi vào `CDC/result/kgc/<model>/`.
+`kgc/run.py` nhận cùng đầu vào với WikiSTAR (`v0` và `vk`), dùng cùng bước ghép section, dự đoán cùng nhãn và được chấm bằng cùng bộ chấm. Cache LLM nằm ở `CDC/result/kgc/<model>/llm_cache.jsonl`, dùng chung cho mọi cấu hình; kết quả của từng cấu hình nằm ở `CDC/result/kgc/<model>/<label>_<context>[_single]/` (ví dụ `kg_full/`, `kg_full_single/`, `llm_full/`, `kg_none/`).
 
 **Pipeline** (`kgc/run.py`, `kgc/compare.py`), cho mỗi cặp `(v0, vk)`:
 
@@ -171,25 +173,34 @@ Toàn bộ dữ liệu: 538 section có thay đổi, 535 request (3 section khô
 
    Cạnh *mentioned_in* nối thực thể với mọi chunk nhắc đến nó, nên một thực thể nối được tất cả các section nhắc lại nó. Cạnh fact `thực thể —quan hệ→ giá trị` được **gộp giữa các section**: cùng (thực thể, quan hệ, giá trị, thời gian) thì thành một cạnh, giữ danh sách nguồn (section, câu gốc).
 4. **Trích cặp fact:** mỗi section tốn 1 request. LLM đọc các hunk và trả về các cặp `(fact cũ, fact mới)` về cùng một chi tiết, nên hai fact của một cặp thẳng hàng ngay từ đầu.
-5. **So mọi trường** của cặp: `subject`, `relation`, `object`, `time`, so ở mức từ (`"1"` khác `"12"`; `"tháng 7"` và `"15 tháng 7"` coi là giống, vì chỉ cụ thể hơn).
-   - có trường khác → ứng viên *change*;
-   - chỉ có fact cũ → *removal*; chỉ có fact mới → *addition*;
-   - không có ứng viên → `NO_CHANGE`, không gọi LLM.
-6. **Ngữ cảnh từ KG**, bỏ qua các chunk chứa câu bị sửa:
+5. **So mọi trường** của cặp: `subject`, `relation`, `object`, `time`.
+   - có trường khác → ứng viên *change*; chỉ có fact cũ → *removal*; chỉ có fact mới → *addition*; không có ứng viên → `NO_CHANGE`, không gọi LLM.
+   - Với `--label kg`, một trường chỉ bị coi là khác **sau khi KG giải quyết**: hai tên cùng một node thực thể (đã gộp tên gọi khác) là giống nhau; ngày, số, khoảng thời gian được so như **giá trị có kiểu** (`kgc/values.py`): `"15/7/1968"` = `"15 tháng 7 năm 1968"`, `"6h"` = `"6 giờ"`, `"năm 1968"` tương thích với `"tháng 7 năm 1968"`. Một fact bị xóa và một fact được thêm về cùng thực thể được ghép lại thành một *change*.
+6. **Quyết định nhãn bằng KG** (`--label kg`, mặc định; `kgc/decide.py`). Mỗi ứng viên:
+   - **neo vào diff**: từ bị đổi theo diff phải nằm trong giá trị bị đổi của ứng viên, nếu không thì là nhiễu của bước trích → `same`; độ chồng lấn dùng để xếp hạng;
+   - **loại lấy từ KG**, không từ một câu: chỗ đổi nằm trong một thực thể của bài → loại của thực thể đó theo các fact của cả bài (PERSON/LOCATION); tên mà KG chưa có loại → danh từ đầu tên (`"Sư đoàn 304"` → PERSON, `"Đồi C2"` → LOCATION, nên số trong tên không bị coi là QUANTITY); ngày hoặc khoảng thời gian → TIME; số → QUANTITY; chỉ đổi quan hệ → EVENT;
+   - **luật quyết định chắc chắn** (không gọi LLM): thực thể bị thay bằng một thực thể khác của bài; ngày/số bị thay bằng giá trị không tương thích trong một cặp *khít* (phần còn lại của hai giá trị giống nhau, số phải đi kèm từ như `"1.200 lính"`); citation `[^N]` bị xóa; fact "bị xóa" nhưng vẫn còn trong section mới → `same`;
+   - còn lại là **mơ hồ** → 1 request/section cho các ứng viên mơ hồ. LLM nhận hunk, định nghĩa nhãn, ứng viên, ngữ cảnh KG và **ghi chú KG** về giá trị cũ và mới (là thực thể loại gì, được nhắc ở những section nào, hay không xuất hiện ở đâu khác trong bài gốc). LLM chỉ phán `conflict`/`removed`/`same`; nếu loại đã do KG xác định (thực thể, ngày, số) thì giữ loại của KG.
+
+   `--label llm` (ablation, thiết kế trước): LLM xác minh và gán loại cho mọi ứng viên, KG chỉ làm ngữ cảnh.
+7. **Ngữ cảnh từ KG** cho các ứng viên gửi LLM, bỏ qua các chunk chứa câu bị sửa:
    - các **section** khác có nhắc đến thực thể của ứng viên (qua cạnh *mentioned_in*);
-   - tối đa `--top-k` (3) **fact** mà chung node thực thể, **hoặc** chứa giá trị bị sửa (cũ hoặc mới, kể cả cụm từ bị đổi như `"15 tháng 7"`), **hoặc** có `subject | relation` gần giống. Mỗi fact hiện kèm số nơi nhắc, các section và câu gốc.
-7. **Xác minh:** mỗi section có ứng viên tốn 1 request. LLM nhận các hunk, định nghĩa nhãn, các ứng viên và ngữ cảnh KG của từng ứng viên, rồi trả về `conflict` (kèm loại), `removed` hoặc `same`. Nếu LLM không nêu loại thì dùng loại do bước 4 gán; nếu vẫn không có loại thì bỏ, không gán mặc định.
-8. **Nhãn:** có `conflict` → `{TYPE}_CONFLICT`; nếu không, có `removed` → `INFO_LOSS`; còn lại → `NO_CHANGE`. Sau đó chiếu xuống đoạn như WikiSTAR.
+   - tối đa `--top-k` (3) **fact** mà chung node thực thể, **hoặc** chứa giá trị bị sửa, **hoặc** có `subject | relation` gần giống. Mỗi fact hiện kèm số nơi nhắc, các section và câu gốc.
+8. **Nhãn của section**, xếp hạng theo độ chồng lấn với diff, quyết định chắc chắn đứng trước: `conflict` → `{TYPE}_CONFLICT`, `removed` → `INFO_LOSS`; không có → `NO_CHANGE`. `--single-label` chỉ giữ nhãn đứng đầu. Sau đó chiếu xuống đoạn như WikiSTAR.
+
+**Một nhãn mỗi section** (`--single-label`, cả ba phương pháp): HKGC gán đúng một nhãn cho mỗi đoạn, nên một phương pháp trả 2–5 nhãn sẽ bị tính thêm false positive. Cờ này giữ một nhãn: WikiSTAR và diff + LLM giữ nhãn đầu tiên trong câu trả lời của model; KGC giữ nhãn xếp hạng cao nhất. Đây là quy tắc dựa vào hiểu biết về dữ liệu, nên báo cáo cả hai chế độ.
 
 ```bash
 python CDC/kgc/run.py --dry-run                  # đếm request từng bước, không gọi API
 python CDC/kgc/run.py --limit-docs 2             # chạy thử
-python CDC/kgc/run.py                            # 65 bài, v1 v2 v3, --context full
-python CDC/kgc/run.py --context none             # ablation: không có ngữ cảnh KG
-python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/metrics.json
+python CDC/kgc/run.py                            # 65 bài, v1 v2 v3, --label kg --context full
+python CDC/kgc/run.py --single-label             # một nhãn mỗi section
+python CDC/kgc/run.py --context none             # ablation: không KG (chỉ còn luật trên giá trị có kiểu)
+python CDC/kgc/run.py --label llm                # ablation: LLM quyết mọi ứng viên, KG chỉ là ngữ cảnh
+python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg_full/metrics.json
 ```
 
-Tuỳ chọn: `--context` (`full`/`tables`/`none`), `--top-k` (3), `--max-candidates` (số ứng viên gửi LLM mỗi section, 12), `--sim-threshold` (0.5), `--alias-threshold` (0.9), `--no-embed` (KG không dùng embedding; bước ghép section vẫn dùng), `--title-threshold`/`--content-threshold`/`--lookback` (của linker, giống WikiSTAR).
+Tuỳ chọn: `--label` (`kg`/`llm`), `--single-label`, `--context` (`full`/`tables`/`none`), `--top-k` (3), `--max-candidates` (số ứng viên gửi LLM mỗi section, 12), `--sim-threshold` (0.5), `--alias-threshold` (0.9), `--no-embed` (KG không dùng embedding; bước ghép section vẫn dùng), `--title-threshold`/`--content-threshold`/`--lookback` (của linker, giống WikiSTAR).
 
 **Số request** trên toàn bộ dữ liệu (v1–v3):
 
@@ -197,7 +208,7 @@ Tuỳ chọn: `--context` (`full`/`tables`/`none`), `--top-k` (3), `--max-candid
 |---|---|
 | KG của bài gốc (`--context full`) | 606 |
 | Trích cặp fact | 533 |
-| Xác minh | ≤ 535 |
+| Xác minh | ≤ 535 (`--label kg`: chỉ các section có ứng viên mơ hồ) |
 
 `--context tables` hoặc `none` bỏ hẳn dòng đầu.
 
@@ -205,11 +216,12 @@ Báo cáo in thêm thống kê KG: số node thực thể, node chunk, cạnh *m
 
 **Đánh giá:** dùng bộ chấm chuẩn giống WikiSTAR. Phần chẩn đoán (`kgc/evaluate.py`) cho biết nhãn gold bị mất ở bước nào:
 - với đoạn contradiction: section của nó có được gửi không, chỗ sửa có nằm trong hunk không, có ứng viên không, có ứng viên chạm chỗ sửa không, LLM có xác nhận không, có đúng loại không;
-- tương tự cho `INFO_LOSS`, và số ứng viên trung bình của section chứa đoạn `PARAPHRASE` (nhiễu đưa vào bước xác minh).
+- tương tự cho `INFO_LOSS`, và số ứng viên trung bình của section chứa đoạn `PARAPHRASE` (nhiễu đưa vào bước xác minh);
+- với `--label kg`: mỗi luật quyết định bao nhiêu ứng viên (do luật hay do LLM), và bao nhiêu nhãn của luật đó là nhãn gold của section. Đây là số liệu cho thấy phần nào của kết quả do KG quyết định.
 
 `marked_span_*` chỉ dùng trong phần chẩn đoán, không dùng khi dự đoán.
 
-Kết quả: `predictions.jsonl` (mỗi section có thay đổi: nhãn, hunk, ứng viên, ngữ cảnh KG, phán quyết), `paragraph_predictions.jsonl`, `metrics.json`.
+Kết quả: `predictions.jsonl` (mỗi section có thay đổi: nhãn đã xếp hạng, hunk, ứng viên kèm luật, độ chồng lấn, ghi chú KG, ngữ cảnh KG, phán quyết), `paragraph_predictions.jsonl`, `metrics.json`.
 
 ## Đo chi phí LLM (áp dụng cho mọi phương pháp)
 

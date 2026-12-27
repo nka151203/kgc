@@ -33,17 +33,21 @@ def _render_mentions(m: dict) -> str:
 
 
 def build_verify_prompt(title: str, section: str, hunks_text: str, cands: list[dict],
-                        context: list[list[dict]], mentions: list[dict] | None = None) -> str:
+                        context: list[list[dict]], mentions: list[dict] | None = None,
+                        notes: list[str] | None = None) -> str:
+    """``notes`` (--label kg): one KG note per claim, shown with KG_CLAIM_TEMPLATE;
+    without notes the prompt is the --label llm one, unchanged."""
     from common.labels import render_definitions
-    from .prompts import CLAIM_TEMPLATE, VERIFY_PROMPT
+    from .prompts import CLAIM_TEMPLATE, KG_CLAIM_TEMPLATE, VERIFY_PROMPT
     mentions = mentions or [{} for _ in cands]
     blocks = []
     for k, (c, ctx, m) in enumerate(zip(cands, context, mentions), 1):
-        blocks.append(CLAIM_TEMPLATE.format(
+        fmt = dict(
             id=k, type=c["type"], kind=c["kind"], old=_render_fact(c["old"]), new=_render_fact(c["new"]),
             fields=", ".join(c["fields"]) or ("whole claim removed" if c["kind"] == "removal" else "whole claim added"),
             mentions=_render_mentions(m),
-            context="\n".join(_render_context(g) for g in ctx) or "     (none found)"))
+            context="\n".join(_render_context(g) for g in ctx) or "     (none found)")
+        blocks.append(KG_CLAIM_TEMPLATE.format(note=notes[k - 1], **fmt) if notes else CLAIM_TEMPLATE.format(**fmt))
     return VERIFY_PROMPT.format(title=title, section=section, definitions=render_definitions(),
                                 hunks=hunks_text, claims="\n".join(blocks))
 

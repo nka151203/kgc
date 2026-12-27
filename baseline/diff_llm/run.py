@@ -68,21 +68,22 @@ def build_prompt(title: str, section: str, hs: list[dict]) -> str:
                          hunks=render_hunks(hs))
 
 
-def parse_labels(text: str) -> set[str] | None:
-    """Section labels; PARAPHRASE is reported as NO_CHANGE (WikiSTAR's label 11)."""
+def parse_labels(text: str) -> list[str] | None:
+    """Section labels in the model's order; PARAPHRASE is reported as NO_CHANGE
+    (WikiSTAR's label 11)."""
     obj = parse_json_object(text)
     if not isinstance(obj, dict) or not isinstance(obj.get("labels"), list):
         return None
-    labs = {str(x).strip().upper() for x in obj["labels"]} & set(LABELS)
-    labs.discard("PARAPHRASE")
-    return labs or {NO_CHANGE}
+    labs = [x for x in dict.fromkeys(str(x).strip().upper() for x in obj["labels"])
+            if x in LABELS and x != "PARAPHRASE"]
+    return labs or [NO_CHANGE]
 
 
 def print_report(report: dict) -> None:
     run = report.get("run", {})
     print("\n=== Diff + LLM baseline (v0 vs vk, WikiSTAR section mapping, changed sentences only) ===")
     for k in ("llm_model", "embedding_model", "versions", "docs", "changed_sections", "match_types",
-              "llm_sections", "parse_failures", "request_failures"):
+              "llm_sections", "single_label", "parse_failures", "request_failures"):
         if k in run:
             print(f"  {k}: {run[k]}")
     print_standard_report(report)
@@ -97,6 +98,8 @@ def main():
     ap.add_argument("--env", type=Path, default=CDC_DIR / ".env")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--limit-docs", type=int, default=None)
+    ap.add_argument("--single-label", action="store_true",
+                    help="keep one label per section (the first in the model's answer); outputs in <model>/single_label/")
     ap.add_argument("--title-threshold", type=float, default=0.8, help="WikiSTAR linker")
     ap.add_argument("--content-threshold", type=float, default=0.99, help="WikiSTAR linker")
     ap.add_argument("--lookback", type=int, default=1000, help="WikiSTAR linker")
@@ -152,7 +155,9 @@ def main():
                 print(f"[llm] {n}/{len(jobs)}")
 
     pred_by_section, n_parse_fail, n_request_fail = {}, 0, 0
-    with (out_dir / "predictions.jsonl").open("w", encoding="utf-8") as f:
+    run_dir = out_dir / "single_label" if args.single_label else out_dir   # the LLM cache stays in out_dir
+    run_dir.mkdir(parents=True, exist_ok=True)
+    with (run_dir / "predictions.jsonl").open("w", encoding="utf-8") as f:
         for u in units:
             raw = None
             if not u["hunks"]:
@@ -164,10 +169,11 @@ def main():
                     labs = {NO_CHANGE}
                 else:
                     raw = res[0]
-                    labs = parse_labels(raw)
-                    if labs is None:
+                    ordered = parse_labels(raw)
+                    if ordered is None:
                         n_parse_fail += 1
-                        labs = {NO_CHANGE}
+                        ordered = [NO_CHANGE]
+                    labs = set(ordered[:1] if args.single_label else ordered)   # --single-label: the first
             pred_by_section[u["key"]] = labs
             d, v, sec = u["key"]
             f.write(json.dumps({"doc_key": d, "version": v, "section": sec, "match_type": u["match_type"],
@@ -175,7 +181,7 @@ def main():
                                ensure_ascii=False) + "\n")
 
     para_preds = project_to_paragraphs(annotations, pred_by_section, sections)
-    with (out_dir / "paragraph_predictions.jsonl").open("w", encoding="utf-8") as f:
+    with (run_dir / "paragraph_predictions.jsonl").open("w", encoding="utf-8") as f:
         for (d, v, p), labs in sorted(para_preds.items()):
             f.write(json.dumps({"doc_key": d, "version": v, "paragraph_idx": p, "pred": sorted(labs)},
                                ensure_ascii=False) + "\n")
@@ -183,12 +189,12 @@ def main():
     report["run"] = {"llm_model": os.environ.get("LLM_MODEL_NAME"),
                      "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME"), "versions": args.versions,
                      "docs": len(doc_keys), "changed_sections": len(units), "match_types": match_types,
-                     "llm_sections": len(jobs), "parse_failures": n_parse_fail,
+                     "llm_sections": len(jobs), "single_label": args.single_label, "parse_failures": n_parse_fail,
                      "request_failures": n_request_fail}
     report["llm_usage"] = llm.usage.to_dict()
-    (out_dir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    (run_dir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print_report(report)
-    print(f"\nresults: {out_dir}")
+    print(f"\nresults: {run_dir}")
 
 
 if __name__ == "__main__":

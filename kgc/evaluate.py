@@ -6,6 +6,8 @@ They use the annotation as is; marked_span_* are only used here, never to predic
 """
 from __future__ import annotations
 
+from collections import Counter, defaultdict
+
 from .graph import norm
 
 CONTRADICTIONS = {"TIME_CONFLICT", "PERSON_CONFLICT", "EVENT_CONFLICT", "QUANTITY_CONFLICT", "LOCATION_CONFLICT"}
@@ -67,6 +69,29 @@ def diagnostics(gold: dict, records: list[dict], para_section: dict, para_preds:
         "verified_removed": sum(any(c.get("verdict") == "removed" for c in rec_of(k)["candidates"]) for k in sec),
         "predicted_info_loss": sum("INFO_LOSS" in para_preds.get(k, set()) for k in keys),
     }
+    # --label kg: what each rule decided, and how often its label is a gold label
+    # of the section's changed paragraphs (verdicts given by the LLM are prefixed llm:)
+    sec_gold = defaultdict(set)
+    for k, sec_name in para_section.items():
+        if sec_name is not None and changed(k):
+            sec_gold[(k[0], k[1], sec_name)].add(gold[k]["error_type"])
+    rules = defaultdict(lambda: {"decisions": Counter(), "labelled": 0, "label_in_gold": 0})
+    for r in records:
+        for c in r["candidates"]:
+            if not c.get("rule"):
+                continue
+            x = rules[c["rule"]]
+            x["decisions"][("llm:" if c.get("asked_llm") else "") + str(c.get("verdict"))] += 1
+            lab = ("INFO_LOSS" if c.get("verdict") == "removed" else
+                   f"{c['verdict_type']}_CONFLICT" if c.get("verdict") == "conflict" and c.get("verdict_type") else None)
+            if lab:
+                x["labelled"] += 1
+                x["label_in_gold"] += lab in sec_gold.get(tuple(r["key"]), set())
+    out["kg_rules"] = ({k: {"decisions": dict(v["decisions"]), "labelled": v["labelled"],
+                            "label_in_gold": v["label_in_gold"]} for k, v in sorted(rules.items())}
+                       if rules else None)
+    out["asked_llm"] = sum(1 for r in records for c in r["candidates"] if c.get("asked_llm"))
+
     keys = [k for k, g in gold.items() if g["error_type"] == "PARAPHRASE" and changed(k)]
     sec = [k for k in keys if rec_of(k)]
     n_c = [len(rec_of(k)["candidates"]) for k in sec]
@@ -82,8 +107,9 @@ def print_report(report: dict) -> None:
     from common.llm import print_llm_usage
 
     run = report.get("run", {})
-    print("\n=== KGC (v0 vs vk: WikiSTAR section mapping -> sentence diff -> fact pairs -> KG context -> verification) ===")
-    for k in ("llm_model", "embedding_model", "versions", "docs", "context", "changed_sections", "match_types",
+    print("\n=== KGC (v0 vs vk: WikiSTAR section mapping -> sentence diff -> fact pairs -> KG -> labels) ===")
+    for k in ("llm_model", "embedding_model", "versions", "docs", "label", "single_label", "context",
+              "changed_sections", "match_types",
               "context_requests", "pair_requests", "verify_requests", "context_facts",
               "extraction_parse_failures", "verify_parse_failures", "request_failures"):
         if k in run:
@@ -111,4 +137,10 @@ def print_report(report: dict) -> None:
           f"verified_removed={l['verified_removed']} predicted={l['predicted_info_loss']}")
     print(f"  PARAPHRASE paragraphs: text_changed={p['text_changed']} section_no_candidate={p['section_no_candidate']} "
           f"mean_section_candidates={p['mean_section_candidates']} predicted_paraphrase={p['predicted_paraphrase']}")
+    if d.get("kg_rules"):
+        print(f"  --label kg: {d['asked_llm']} candidates sent to the LLM; per rule "
+              f"(decisions, labels that are a gold label of the section):")
+        for rule, x in d["kg_rules"].items():
+            dec = ", ".join(f"{k}={v}" for k, v in sorted(x["decisions"].items()))
+            print(f"    {rule:18s} {dec}   label in gold {x['label_in_gold']}/{x['labelled']}")
     print_llm_usage(report.get("llm_usage"))

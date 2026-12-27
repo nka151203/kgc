@@ -50,13 +50,15 @@ def parse_pairs(response: str) -> list[dict] | None:
     return out
 
 
-def candidates(pairs: list[dict], max_candidates: int = 12) -> list[dict]:
-    """Pairs that differ in at least one field, changes first."""
+def candidates(pairs: list[dict], max_candidates: int = 12, differ=None) -> list[dict]:
+    """Pairs that differ in at least one field, changes first. ``differ(field,
+    old, new)`` decides whether a field changed (default: word level)."""
+    differ = differ or (lambda field, a, b: strings_differ(a, b))
     changes, removals, additions = [], [], []
     for p in pairs:
         o, n = p["old"], p["new"]
         if o and n:
-            fields = [f for f in FIELDS if strings_differ(o[f], n[f])]
+            fields = [f for f in FIELDS if differ(f, o[f], n[f])]
             if fields:
                 changes.append(dict(p, kind="change", fields=fields))
         elif o:
@@ -142,6 +144,36 @@ class ContextKG:
             if is_linked or has_value or sim >= sim_threshold:
                 scored.append((sim + (0.5 if is_linked else 0.0) + (0.5 if has_value else 0.0), g["id"]))
         return [dict(self.kg.facts[j], sources=sources[j]) for _, j in sorted(scored, reverse=True)[:top_k]]
+
+    def entities_in(self, toks: list[str]) -> list[tuple[int, int, str]]:
+        """Entity nodes whose name (or alias) is a word sequence of ``toks``
+        (normalized words): [(start, end, node)], longest first, no overlaps."""
+        found = []
+        for name, node in self.kg.alias.items():
+            nt = name.split()
+            if len(name) < 3 or len(nt) > len(toks):
+                continue
+            for i in range(len(toks) - len(nt) + 1):
+                if toks[i:i + len(nt)] == nt:
+                    found.append((i, i + len(nt), node))
+        out, used = [], set()
+        for i, j, node in sorted(found, key=lambda x: x[0] - x[1]):
+            if not used & set(range(i, j)):
+                used |= set(range(i, j))
+                out.append((i, j, node))
+        return out
+
+    def value_places(self, value: str, exclude_locs: set) -> list[str]:
+        """Sections (outside the edited text) whose facts state ``value``
+        (canonical, date-compatible)."""
+        from .values import contains_value
+        if len(norm(value)) < 2:
+            return []
+        secs = []
+        for g in self.kg.facts:
+            if contains_value(g["object"], value) or contains_value(g["subject"], value):
+                secs += [x["section"] for x in g["sources"] if x["loc"] not in exclude_locs]
+        return list(dict.fromkeys(secs))
 
     def mentions(self, query: dict, ftype: str, exclude_locs: set) -> dict[str, list[str]]:
         """{entity name: sections it is mentioned in, outside the edited text}."""

@@ -14,13 +14,16 @@ graph: two kinds of nodes.
                                     the entity, so one entity links all the
                                     sections it is repeated in
 
+Entity nodes are typed (PERSON / LOCATION) by the roles they play in the facts
+of the whole article, not by one sentence.
+
 kgc/compare.py queries it for the context of an edit.
 """
 from __future__ import annotations
 
 import math
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 ENTITY_OBJECT_TYPES = {"PERSON", "LOCATION"}
 _CITE = re.compile(r"\[\^\d+\]")
@@ -103,12 +106,21 @@ class DocKG:
                     if _dot(vecs[a], vecs[b]) >= threshold:
                         parent[find(b)] = find(a)
         self.alias = {n: find(n) for n in names}
+        self.type_votes: dict[str, Counter] = defaultdict(Counter)
         for f in self.facts:
             f["subject_node"] = self.alias.get(norm(f["subject"]))
             f["object_node"] = self.alias.get(norm(f["object"])) if f["type"] in ENTITY_OBJECT_TYPES else None
             for node in (f["subject_node"], f["object_node"]):
                 if node:
                     self.node_facts[node].add(f["id"])
+            if f["object_node"]:          # an entity is typed by the roles it plays across the article
+                self.type_votes[f["object_node"]][f["type"]] += 1
+
+    def node_type(self, node: str | None) -> str | None:
+        """PERSON / LOCATION if the article uses the entity that way (majority of
+        the facts it is the object of, over all sections), else None."""
+        votes = self.type_votes.get(node) if node else None
+        return votes.most_common(1)[0][0] if votes else None
 
     # ---- merge across sections (MiniRAG-style entity <-> chunk links) ----
     def merge(self) -> None:
