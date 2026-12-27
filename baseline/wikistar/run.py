@@ -138,6 +138,22 @@ def parse_response(response: str, taxonomy: dict, lenient: bool):
     return parsed
 
 
+def answer_order(response: str, labels: list[int], taxonomy: dict) -> list[int]:
+    """WikiSTAR's parser returns the labels sorted by number; this restores the
+    order in which the model wrote them (first mention of the label number as a
+    JSON key, or of its category name), for --single-label. Labels not found keep
+    their parser order at the end."""
+    def pos(n):
+        hits = [m.start() for m in re.finditer(rf'"\s*{n}\s*"\s*:', response)]
+        name = taxonomy.get(n, {}).get("category")
+        if name:
+            k = response.lower().find(name.strip().lower())
+            if k >= 0:
+                hits.append(k)
+        return min(hits) if hits else len(response) + labels.index(n)
+    return sorted(labels, key=pos)
+
+
 # --------------------------------------------------------------------------- #
 # Data
 # --------------------------------------------------------------------------- #
@@ -175,7 +191,8 @@ def main():
     ap.add_argument("--versions", nargs="+", default=["v1", "v2", "v3"])
     ap.add_argument("--out", type=Path, default=CDC_DIR / "result" / "wikistar")
     ap.add_argument("--single-label", action="store_true",
-                    help="keep one label per section (the first in the model's answer); prompts unchanged, "
+                    help="keep one label per section (the first the model wrote; WikiSTAR's parser sorts "
+                         "labels by number, so the order is read back from the response); prompts unchanged, "
                          "outputs in <model>/single_label/")
     ap.add_argument("--env", type=Path, default=CDC_DIR / ".env")
     ap.add_argument("--workers", type=int, default=4, help="parallel LLM requests")
@@ -280,7 +297,8 @@ def main():
                 n_parse_fail += 1
         r["Labels"] = parsed["Labels"] if parsed else None
         r["Explanations"] = parsed["Explanation"] if parsed else None
-        ordered = list(dict.fromkeys(num_to_name[n] for n in parsed["Labels"])) if parsed else [NO_CHANGE]
+        nums = answer_order(r["Response"], parsed["Labels"], tax) if parsed else []
+        ordered = list(dict.fromkeys(num_to_name[n] for n in nums)) if parsed else [NO_CHANGE]
         # Label 11 must be used alone per the template; if mixed, the other labels win.
         if len(ordered) > 1:
             ordered = [x for x in ordered if x != NO_CHANGE]
