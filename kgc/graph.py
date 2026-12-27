@@ -1,16 +1,11 @@
 """
-Document knowledge graph and candidate retrieval.
+Document knowledge graph of facts.
 
 Nodes are canonical entity strings (fact subjects, and objects of entity-like
 types). Each fact is an edge subject -relation-> object carrying its type,
 time and provenance (location, section). Aliases are merged by embedding
-similarity when an embedder is available.
-
-Candidate retrieval (the "hidden information" step): for a fact in a paragraph,
-look in its 1-hop neighbourhood (facts that share a canonical node with it)
-and among facts with a lexically/semantically similar subject+relation, for
-facts in a *different* location of the same type whose value differs. These
-pairs are what the LLM verifies; the rest of the document is never sent.
+similarity when an embedder is available. kgc/compare.py queries it for the
+context of an edit.
 """
 from __future__ import annotations
 
@@ -114,52 +109,3 @@ class DocKG:
         for f, v in zip(self.facts, embed_fn(keys)):
             self.key_vec[f["id"]] = _unit(v)
 
-    # ---- retrieval ----------------------------------------------------------
-    def neighbours(self, f: dict) -> set[int]:
-        out = set()
-        for node in (f.get("subject_node"), f.get("object_node")):
-            if node:
-                out |= self.node_facts[node]
-        out.discard(f["id"])
-        return out
-
-    def _similarity(self, f: dict, g: dict) -> float:
-        if f["id"] in self.key_vec and g["id"] in self.key_vec:
-            return _dot(self.key_vec[f["id"]], self.key_vec[g["id"]])
-        return jaccard(tokens(f["subject"] + " " + f["relation"]), tokens(g["subject"] + " " + g["relation"]))
-
-    @staticmethod
-    def values_differ(f: dict, g: dict, field: str = "object") -> bool:
-        return strings_differ(f.get(field) or "", g.get(field) or "")
-
-    def candidate_pairs(self, top_k: int = 3, max_pairs: int = 80, sim_threshold: float = 0.5) -> list[tuple]:
-        """Return [(i, j, score, via)] with i a paragraph fact, j another location."""
-        by_type = defaultdict(list)
-        for g in self.facts:
-            if g["type"] != "OTHER":
-                by_type[g["type"]].append(g)
-        scored: dict[tuple, tuple] = {}
-        for f in self.facts:
-            if f["type"] == "OTHER" or f["kind"] != "paragraph":
-                continue
-            neigh = self.neighbours(f)
-            options = []
-            for g in by_type[f["type"]]:
-                if g["loc"] == f["loc"] or not self.values_differ(f, g):
-                    continue
-                sim = self._similarity(f, g)
-                linked = g["id"] in neigh
-                if linked or sim >= sim_threshold:
-                    options.append((sim + (0.5 if linked else 0.0), g["id"], "graph" if linked else "similarity"))
-            for score, j, via in sorted(options, reverse=True)[:top_k]:
-                key = tuple(sorted((f["id"], j)))
-                if key not in scored or scored[key][0] < score:
-                    scored[key] = (score, via)
-        pairs = sorted(((i, j, s, via) for (i, j), (s, via) in scored.items()), key=lambda x: -x[2])
-        return pairs[:max_pairs]
-
-    def support(self, f: dict) -> int:
-        """Other facts in the neighbourhood that state the same value as f."""
-        v = norm(f["object"])
-        return sum(1 for j in self.neighbours(f)
-                   if self.facts[j]["loc"] != f["loc"] and norm(self.facts[j]["object"]) == v)

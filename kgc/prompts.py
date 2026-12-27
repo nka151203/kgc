@@ -1,4 +1,4 @@
-"""Prompts used by KGC (fact extraction and pair verification)."""
+"""Prompts used by KGC: fact extraction (context KG), fact pairs of an edit, verification."""
 
 FACT_TYPES = ("TIME", "PERSON", "LOCATION", "QUANTITY", "EVENT", "OTHER")
 
@@ -27,29 +27,7 @@ Unit:
 \"\"\"
 """
 
-VERIFY_PROMPT = """Below are pairs of statements taken from different places of the same Wikipedia article "{title}". Each pair was retrieved because both statements are about the same entity or event and give different values.
-
-For each pair decide whether the two statements are CONTRADICTORY: they make incompatible claims about the same thing (same event or entity, same attribute, same time frame). These are NOT contradictions: different events or time periods, one value being more specific or a part of the other, approximate vs exact values, or different but compatible details.
-
-If contradictory, give:
-- "type": TIME (dates/durations), PERSON (who did it), LOCATION (where), QUANTITY (numbers) or EVENT (what happened / outcome / cause);
-- "suspect": "A" or "B" = the statement more likely to be the erroneous one (for example because it disagrees with the rest of the article as far as you can tell from the pair), or "unknown".
-
-Return only JSON of the form:
-{{"results": [{{"id": 1, "contradiction": true, "type": "TIME", "suspect": "A", "reason": "..."}}]}}
-with one entry per pair id.
-
-{pairs}
-"""
-
-PAIR_TEMPLATE = """Pair {id}:
-A (section "{sec_a}"): {ev_a}
-   fact: {s_a} | {r_a} | {o_a}
-B (section "{sec_b}"): {ev_b}
-   fact: {s_b} | {r_b} | {o_b}
-"""
-
-# ---- setting A: v0 vs vk, starting from the sentence diff (common/diff.py) ----
+# ---- the edit: fact pairs from the sentence diff (common/diff.py), then verification ----
 
 PAIR_EXTRACT_PROMPT = """You compare two revisions of one paragraph of the Wikipedia article "{title}" (section "{section}"). Only the sentences that differ are shown, with the words that changed.
 
@@ -69,7 +47,7 @@ Rules:
 {hunks}
 """
 
-VERIFY_A_PROMPT = """An editor revised one paragraph of the Wikipedia article "{title}" (section "{section}"). The changed sentences are shown first (ORIGINAL vs REVISED). Then come the claims that differ between the two texts, each with related facts that the article's knowledge graph holds elsewhere in the article (other paragraphs, infobox and tables of the original revision).
+VERIFY_PROMPT = """An editor revised one paragraph of the Wikipedia article "{title}" (section "{section}"). The changed sentences are shown first (ORIGINAL vs REVISED). Then come the claims that differ between the two texts, each with related facts that the article's knowledge graph holds elsewhere in the article (other paragraphs, infobox and tables of the original revision).
 
 Labels:
 {definitions}
@@ -91,7 +69,7 @@ Claims:
 {claims}
 """
 
-A_CLAIM_TEMPLATE = """Claim {id} ({type}; {kind}):
+CLAIM_TEMPLATE = """Claim {id} ({type}; {kind}):
    original: {old}
    revised:  {new}
    differs in: {fields}

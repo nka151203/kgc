@@ -12,10 +12,10 @@ CDC/
 │   ├── evaluate.py           # chấm điểm chuẩn theo annotation HKGC (mọi phương pháp)
 │   ├── parse.py              # chia đoạn đúng như HKGC (+ bảng, infobox)
 │   ├── paragraphs.py         # cặp đoạn (v0, vk) cho các phương pháp mức đoạn
-│   ├── diff.py               # diff mức câu: hunk + từ bị đổi (diff+LLM và KGC-A dùng chung)
+│   ├── diff.py               # diff mức câu: hunk + từ bị đổi (diff+LLM và KGC dùng chung)
 │   ├── labels.py             # định nghĩa nhãn gửi LLM (lấy từ taxonomy của WikiSTAR + PARAPHRASE)
 │   └── llm_json.py           # đọc JSON từ output LLM
-├── kgc/                      # phương pháp KG (A: v0 vs vk; B: chỉ vk)
+├── kgc/                      # phương pháp KG (v0 vs vk, cùng đầu vào/đầu ra với WikiSTAR)
 ├── baseline/
 │   ├── wikistar/
 │   │   ├── run.py            # baseline WikiSTAR
@@ -124,7 +124,7 @@ HKGC có 13 dòng gán nhãn conflict nhưng `text_old == text_new` (12 dòng th
 
 ## Baseline đối chứng: diff + LLM (không KG)
 
-`baseline/diff_llm/run.py` là bản đối chứng cho KGC thiết lập A: cùng đầu vào, cùng hunk diff, cùng định nghĩa nhãn, nhưng **không có fact và KG**. Khoảng cách giữa hai phương pháp là phần KG đóng góp.
+`baseline/diff_llm/run.py` là bản đối chứng cho KGC: cùng đầu vào, cùng hunk diff, cùng định nghĩa nhãn, nhưng **không có fact và KG**. Khoảng cách giữa hai phương pháp là phần KG đóng góp.
 
 Cho mỗi đoạn của mỗi cặp `(v0, vk)`:
 1. văn bản không đổi → `NONE`, không gọi LLM;
@@ -140,21 +140,17 @@ python CDC/baseline/diff_llm/run.py --eval-only CDC/result/diff_llm/<model>/metr
 
 Toàn bộ dữ liệu: 538 request, khoảng 0,75 triệu input token. Kết quả: `CDC/result/diff_llm/<model>/` (`predictions.jsonl`, `metrics.json`, `llm_cache.jsonl`).
 
-**Trần điểm khi LLM đúng hoàn toàn** (kiểm tra bằng LLM giả, micro-F1 conflict): WikiSTAR 0.973, diff + LLM 0.958, KGC-A 0.952. Phần thiếu chủ yếu là 12 dòng có nhãn nhưng văn bản không đổi, và vài đoạn mà chỗ sửa không hiện ra trong diff.
+**Trần điểm khi LLM đúng hoàn toàn** (kiểm tra bằng LLM giả, micro-F1 conflict): WikiSTAR 0.973, diff + LLM 0.958, KGC 0.952. Phần thiếu chủ yếu là 12 dòng có nhãn nhưng văn bản không đổi, và vài đoạn mà chỗ sửa không hiện ra trong diff.
 
 ## KGC: phát hiện xung đột bằng KG của fact
 
-`kgc/run.py` có hai thiết lập. **Thiết lập A** (mặc định) nhận cùng đầu vào với WikiSTAR (`v0` và `vk`), dự đoán được cả 8 nhãn HKGC, và là phép so sánh chính với WikiSTAR. **Thiết lập B** chỉ nhìn `vk`, là bài toán khó hơn, không so trực tiếp với WikiSTAR được.
-
-Kết quả ghi vào `CDC/result/kgc/<model>/setting_<A|B>/`. Cache LLM `CDC/result/kgc/<model>/llm_cache.jsonl` dùng chung cho cả hai thiết lập.
-
-### Thiết lập A: so `v0` với `vk` (mặc định)
+`kgc/run.py` nhận cùng đầu vào với WikiSTAR (`v0` và `vk`), dự đoán cùng 8 nhãn HKGC cho từng đoạn, và được chấm bằng cùng bộ chấm. Kết quả và cache LLM ghi vào `CDC/result/kgc/<model>/`.
 
 **Pipeline** (`kgc/run.py`, `kgc/compare.py`), cho mỗi cặp `(v0, vk)`:
 
 1. **Diff câu** (`common/diff.py`): đoạn có văn bản giống hệt `v0` → `NONE`, không gọi LLM (cùng tiêu chí WikiSTAR dùng để bỏ qua section không đổi). Đoạn có đổi được diff theo câu: các *hunk* (câu cũ, câu mới) kèm danh sách từ bị đổi. Hunk giống hệt baseline diff + LLM. Đoạn không còn hunk nào (chỉ đổi khoảng trắng, dấu câu) → `PARAPHRASE`.
 2. **KG của bài gốc** (`--context`):
-   - `full` (mặc định): trích fact từ mọi đơn vị của `v0` (đoạn văn, infobox, bảng), dùng cùng prompt và chung cache với thiết lập B;
+   - `full` (mặc định): trích fact từ mọi đơn vị của `v0` (đoạn văn, infobox, bảng), mỗi đơn vị 1 request, có cache;
    - `tables`: chỉ fact của infobox và bảng, đổi bằng luật, không tốn request;
    - `none`: không có ngữ cảnh.
 3. **Trích cặp fact:** mỗi đoạn có thay đổi tốn 1 request. LLM đọc các hunk và trả về các cặp `(fact cũ, fact mới)` về cùng một chi tiết, nên hai fact của một cặp thẳng hàng ngay từ đầu.
@@ -174,7 +170,7 @@ python CDC/kgc/run.py --dry-run                  # đếm request từng bước
 python CDC/kgc/run.py --limit-docs 2             # chạy thử
 python CDC/kgc/run.py                            # 65 bài, v1 v2 v3, --context full
 python CDC/kgc/run.py --context none             # ablation: không có ngữ cảnh KG
-python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/setting_A/metrics.json
+python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/metrics.json
 ```
 
 Tuỳ chọn: `--context` (`full`/`tables`/`none`), `--top-k` (3), `--max-candidates` (số ứng viên gửi LLM mỗi đoạn, 12), `--sim-threshold` (0.5), `--alias-threshold` (0.9), `--no-embed`.
@@ -183,7 +179,7 @@ Tuỳ chọn: `--context` (`full`/`tables`/`none`), `--top-k` (3), `--max-candid
 
 | Bước | Request | Input token |
 |---|---|---|
-| KG của bài gốc (`--context full`) | 606 | ~0,71 triệu (chung cache với thiết lập B) |
+| KG của bài gốc (`--context full`) | 606 | ~0,71 triệu |
 | Trích cặp fact | 536 | ~0,72 triệu |
 | Xác minh | ≤ 538 | ~1,2 triệu |
 
@@ -197,41 +193,9 @@ Tuỳ chọn: `--context` (`full`/`tables`/`none`), `--top-k` (3), `--max-candid
 
 Kết quả: `predictions.jsonl` (mỗi đoạn có thay đổi: nhãn, hunk, ứng viên, ngữ cảnh KG, phán quyết), `metrics.json`.
 
-### Thiết lập B: mâu thuẫn bên trong `vk` (`--setting B`)
-
-**Bài toán:** chỉ có `vk`, không có `v0`. Tìm các đoạn của `vk` mâu thuẫn với chỗ khác trong chính tài liệu. HKGC chỉ sửa một đoạn, còn infobox, bảng và các section khác vẫn giữ sự kiện gốc. Khoảng 63% conflict có giá trị cũ vẫn còn ở chỗ khác trong `vk` (ước lượng theo chuỗi).
-
-**Pipeline** (`kgc/run.py --setting B`):
-
-1. `common/parse.py`: chia đoạn giống hệt HKGC (`para_idx` khớp annotation), cộng thêm bảng và infobox. `vk` được dựng từ khối của `v0` và `text_new`, đúng cách notebook HKGC tạo `vk`.
-2. `extract.py`: mỗi đơn vị (đoạn hoặc bảng) là 1 request LLM, trích fact `(subject, relation, object, type, time, evidence)`.
-3. `graph.py`: KG với node là thực thể đã chuẩn hóa (gộp alias bằng embedding) và cạnh là fact kèm nguồn gốc.
-4. Truy hồi: với mỗi fact trong đoạn, tìm fact ở chỗ khác cùng loại, chung node (1-hop) hoặc có subject+relation gần giống, nhưng khác giá trị. Kết quả là các cặp ứng viên.
-5. `verify.py`: LLM xác minh theo lô các cặp: có mâu thuẫn không, loại gì, bên nào đáng nghi. Chỉ các cặp ứng viên được gửi cho LLM, không gửi cả tài liệu.
-6. Bên đáng nghi được gắn nhãn. Nếu LLM trả `unknown` thì chọn bên có ít fact ủng hộ hơn trong KG; nếu hòa thì gắn cả hai đầu là đoạn văn.
-
-```bash
-python CDC/kgc/run.py --setting B --dry-run
-python CDC/kgc/run.py --setting B                   # 65 bài, v1 v2 v3
-python CDC/kgc/run.py --setting B --include-v0      # chạy thêm trên v0 để đo báo động giả
-python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/setting_B/metrics.json
-```
-
-Tuỳ chọn: `--top-k` (ứng viên mỗi fact, mặc định 3), `--max-pairs` (cặp mỗi tài liệu, 80), `--sim-threshold` (0.5), `--alias-threshold` (0.9), `--verify-batch` (cặp mỗi request, 8), `--no-embed` (chỉ dùng độ giống từ vựng).
-
-**Đánh giá:** chấm chuẩn theo annotation HKGC (mục *Chấm điểm chuẩn*), giống mọi phương pháp. Đoạn đáng nghi nhận nhãn conflict của cặp, các đoạn còn lại là `NONE`. Thiết lập B chỉ nhìn `vk` nên **không thể** dự đoán `PARAPHRASE` hay `INFO_LOSS`; các nhãn đó được chấm như annotation (bị tính là sai), không bị loại.
-
-Thêm phần **chẩn đoán riêng của thiết lập B** (`kgc/evaluate.py`), tính trên nhãn gốc:
-
-- **Pair lenient**: cặp được xác minh là đúng nếu chạm một đoạn mang nhãn contradiction (có biến thể yêu cầu đúng loại).
-- **Side accuracy**: trong các cặp đúng, tỉ lệ chọn đúng đoạn bị sửa làm bên đáng nghi.
-- **Document**: `vk` có mâu thuẫn hay không. Với `--include-v0`: số báo động giả trên bài gốc.
-
-Kết quả ghi vào `CDC/result/kgc/<model>/setting_B/`: `facts.jsonl`, `pairs.jsonl` (cặp, phán quyết, bên đáng nghi), `predictions.jsonl`, `metrics.json`.
-
 ## Đo chi phí LLM (áp dụng cho mọi phương pháp)
 
-Mọi phương pháp (các baseline và `kgc.py`) gọi LLM qua `common/llm.py`, để chi phí được đo cùng một cách:
+Mọi phương pháp (các baseline và `kgc/run.py`) gọi LLM qua `common/llm.py`, để chi phí được đo cùng một cách:
 
 ```python
 from common.llm import ChatLLM, load_env, print_llm_usage

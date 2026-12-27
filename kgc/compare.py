@@ -1,5 +1,5 @@
 """
-Setting A: fact pairs of the edit + context from the article's knowledge graph.
+Fact pairs of the edit + context from the article's knowledge graph.
 
   1. parse_pairs: the LLM extracts aligned (old fact, new fact) pairs from the
      sentence diff of a paragraph (common/diff.py), in one call for both sides,
