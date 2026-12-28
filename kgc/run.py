@@ -21,15 +21,17 @@ every label comes from the diff of two small graphs.
                 or --extract records (ablation, MiniRAG records); entity nodes
                 linked to section nodes, merged by name only (time: identical
                 name). --max-tokens caps each answer.
-  4. graph diff (kgc/graphdiff.py): old/new nodes paired by a mix score
-                (--w-embed 0.3 x embedding + --w-char 0.7 x characters +
-                --w-neighbor x neighbours); each touched pair checked by code
-                (dates, numbers, numbers in names) or by one yes/no SLM question;
-                statements between joined nodes merged above
-                --edge-merge-threshold, the ones left apart asked yes/no.
-                Pair of different meaning -> {TYPE}_CONFLICT; statements of
-                different meaning -> EVENT_CONFLICT; old node gone and not
-                mentioned any more, or [^N] gone -> INFO_LOSS; none -> NO_CHANGE
+  4. graph diff (kgc/graphdiff.py): nodes merged on normalized names only
+                (fuzzy > --node-merge-threshold 0.95; time names identical;
+                names with numbers need the same numbers); statements between
+                two nodes merged above --edge-merge-threshold 0.9 (the only use
+                of embeddings), between --edge-ask-threshold 0.8 and 0.9 after a
+                yes/no SLM question. An old-only node replaced by a new-only one
+                on the same kept node and relation -> {TYPE}_CONFLICT unless code
+                finds the same typed value; old and new statements still apart
+                between kept nodes -> EVENT_CONFLICT; old
+                node gone and not mentioned any more, or [^N] gone -> INFO_LOSS;
+                none -> NO_CHANGE
   5. predict  : section labels -> paragraphs with WikiSTAR's projection
 
 --label llm (ablation): fact pairs of each edit + KG context, and one LLM call
@@ -408,7 +410,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
             n_salvaged += salvaged and bool(ents)
             n_capped += bool(args.max_tokens and res[1] and (res[1].get("completion_tokens") or 0) >= args.max_tokens)
 
-    # ---- 3. two small graphs per edit, pairing and code checks ----
+    # ---- 3. two small graphs per edit: node merging (normalized names), substitutions ----
     diffs = {}
     for u in with_hunks:
         graphs = []
@@ -419,10 +421,9 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
                     g.add(*prompts[p], section=title)
             graphs.append(g)
         diffs[u["key"]] = SectionDiff(*graphs, u["old_section"], u["section"], u["hunks"], u["new"], kg_embed,
-                                      args.w_embed, args.w_char, args.w_neighbor, args.pair_threshold,
-                                      args.edge_merge_threshold, args.max_edges)
+                                      args.node_merge_threshold, args.edge_merge_threshold, args.edge_ask_threshold)
 
-    # ---- 4. yes/no questions to the SLM: entity pairs, then statements between joined nodes ----
+    # ---- 4. yes/no questions to the SLM: statements left apart between two kept nodes ----
     check_params = {"max_tokens": args.check_max_tokens} if args.check_max_tokens else {}
     n_check_fail = 0
 
@@ -439,9 +440,6 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         return answers
 
     titles_of = {u["key"]: titles[u["key"][0]] for u in with_hunks}
-    answers = ask({k: sd.entity_prompts(titles_of[k]) for k, sd in diffs.items()}, "same-entity")
-    for k, sd in diffs.items():
-        sd.set_entity_answers(answers[k])
     answers = ask({k: sd.edge_prompts(titles_of[k]) for k, sd in diffs.items()}, "same-relation")
     for k, sd in diffs.items():
         sd.set_edge_answers(answers[k])
@@ -484,9 +482,9 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         "answers_at_max_tokens": n_capped, "salvaged_answers": n_salvaged, "check_failures": n_check_fail,
         "graph": dict(graph_totals),
         "params": {k: getattr(args, k) for k in ("extract", "max_tokens", "no_infobox", "edit_scope", "chunk_tokens",
-                                                 "chunk_overlap", "w_embed", "w_char", "w_neighbor",
-                                                 "pair_threshold", "edge_merge_threshold", "check_max_tokens",
-                                                 "max_edges", "no_embed", "title_threshold",
+                                                 "chunk_overlap", "node_merge_threshold", "edge_merge_threshold",
+                                                 "edge_ask_threshold",
+                                                 "check_max_tokens", "no_embed", "title_threshold",
                                                  "content_threshold", "lookback")},
     }
     report["llm_usage"] = llm.usage.to_dict()
@@ -520,16 +518,14 @@ def main():
     ap.add_argument("--chunk-overlap", type=int, default=100, help="MiniRAG chunk overlap (tokens)")
     ap.add_argument("--no-infobox", action="store_true",
                     help="--label kg: edit graphs from the section only, without the infobox as context (ablation)")
-    ap.add_argument("--w-embed", type=float, default=0.3, help="--label kg pairing: weight of the embedding cosine")
-    ap.add_argument("--w-char", type=float, default=0.7, help="--label kg pairing: weight of character similarity")
-    ap.add_argument("--w-neighbor", type=float, default=0.5,
-                    help="--label kg pairing: weight of neighbour similarity (Jaccard), added to the mix")
-    ap.add_argument("--pair-threshold", type=float, default=0.6, help="--label kg: minimum pairing score")
-    ap.add_argument("--edge-merge-threshold", type=float, default=0.95,
-                    help="--label kg: statements on one edge are merged above this relation cosine")
+    ap.add_argument("--node-merge-threshold", type=float, default=0.95,
+                    help="--label kg: two normalized node names merge above this fuzzy score (difflib ratio)")
+    ap.add_argument("--edge-merge-threshold", type=float, default=0.9,
+                    help="--label kg: statements between two nodes merge above this relation cosine")
+    ap.add_argument("--edge-ask-threshold", type=float, default=0.8,
+                    help="--label kg: between this cosine and --edge-merge-threshold, a yes/no SLM question decides")
     ap.add_argument("--check-max-tokens", type=int, default=16,
                     help="--label kg: cap on each yes/no answer (0 = server default)")
-    ap.add_argument("--max-edges", type=int, default=8, help="--label kg: edges shown per node in a yes/no question")
     ap.add_argument("--max-candidates", type=int, default=12, help="claims sent to the verifier per paragraph")
     ap.add_argument("--top-k", type=int, default=3, help="related KG facts shown per claim")
     ap.add_argument("--sim-threshold", type=float, default=0.5,

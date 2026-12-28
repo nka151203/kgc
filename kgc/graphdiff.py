@@ -4,37 +4,33 @@ Labels from the diff of two small graphs (--label kg).
 For one changed section, the small LM has extracted (kgc/facts.py, or MiniRAG
 records with --extract records) a graph of the original side G_old (the old
 section) and one of the revised side G_new (the new section). The infobox of
-each revision is only context in the extraction prompt (full names, what the
-entities are); no fact comes from it. Nodes linked to another section (none in
-the default pipeline) are context only.
+each revision is only context in the extraction prompt; no fact comes from it.
 
-  1. merge   identical nodes are one node, no check: a time node only with the
-             identical name (no character may differ), any other node with the
-             same normalized name; both must be in the edited section, or both
-             context only. Nodes whose name holds a number (outside time) are
-             never merged otherwise.
-  2. pair    the remaining old and new nodes of the edited section are paired
-             one to one (greedy) by
-               mix = w_embed * embedding cosine + w_char * character similarity
-                     + w_neighbor * neighbour similarity (Jaccard)
-             between nodes of compatible types (same type, or one side
-             untyped / other). The score only pairs: it never decides meaning.
-  3. check   every pair the diff touches (its words changed):
-               code   dates, numbers, durations (typed values) and the numbers
-                      inside names ("Sư đoàn 304" / "Sư đoàn 308") are compared
-               SLM    every other pair: one yes/no question "same meaning?",
-                      with the pair's edges in both graphs
-  4. edges   the two graphs are joined through the same-meaning pairs; the
-             statements between two joined nodes are merged when they have the
-             same direction and the same relation (embedding cosine >
-             --edge-merge-threshold). An original statement and a revised one
-             that stay separate are asked to the SLM (yes/no "same meaning?":
-             "A killed B" / "A did not kill B" are close in embedding space).
-  5. labels  pair of different meaning              -> {TYPE}_CONFLICT (type of the pair)
-             statements of different meaning        -> EVENT_CONFLICT
-             old node not paired and the new section
-             no longer mentions it, or a [^N] gone  -> INFO_LOSS
-             nothing                                -> NO_CHANGE (PARAPHRASE)
+  1. merge nodes   on the facts only, no embedding and no LM: a node is its
+                   normalized name (kgc/minirag.py canon_name: NFC, no
+                   punctuation, collapsed spaces, upper case); two names merge
+                   when fuzzy_score (difflib ratio) > --node-merge-threshold
+                   (0.95), except that a time name merges only when identical
+                   and a name holding numbers only with the same numbers
+                   ("SƯ ĐOÀN 304" / "SƯ ĐOÀN 308" stay two nodes). The same
+                   merging holds inside a graph and between the two graphs.
+  2. merge edges   the only use of embeddings: between two kept nodes,
+                   statements of the same direction whose relations are equal
+                   after normalization or have cosine > --edge-merge-threshold
+                   (0.9) merge; with --edge-ask-threshold (0.8) < cosine <= 0.9
+                   one yes/no question to the SLM decides ("same meaning?");
+                   lower cosine or another direction: they stay apart.
+  3. read the diff, only where the sentence diff changed words:
+     substitution  an old-only node T and a new-only node U hang on the same
+                   kept node by the same relation (cosine > 0.9): U took T's
+                   place. Code compares typed values (dates, numbers,
+                   durations): compatible -> the same fact reworded; else
+                   -> {TYPE}_CONFLICT (type of T / U)
+     statements    two kept nodes with an original statement and a revised one
+                   still apart after edge merging -> EVENT_CONFLICT
+     removal       an old-only node not replaced, which the new section no
+                   longer mentions, or a [^N] marker gone -> INFO_LOSS
+     nothing       -> NO_CHANGE (PARAPHRASE)
 """
 from __future__ import annotations
 
@@ -42,14 +38,14 @@ import difflib
 import re
 from collections import Counter
 
-from .graph import _dot, _unit, norm
-from .minirag import TYPE_TO_LABEL, EntityGraph
-from .prompts import SAME_ENTITY_PROMPT, SAME_RELATION_PROMPT
+from .graph import _dot, _unit
+from .minirag import TYPE_TO_LABEL, EntityGraph, canon_name
+from .prompts import SAME_RELATION_PROMPT
 from .values import compatible, parse_value
 
 _WORD = re.compile(r"\[\^\d+\]|\w+", flags=re.UNICODE)
 _MARKER = re.compile(r"\[\^\d+\]")
-_NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+_NUMBER = re.compile(r"\d+")
 _UNTYPED = (None, "other")
 _YESNO = re.compile(r"\b(yes|no|có|không)\b", flags=re.IGNORECASE)
 
@@ -63,12 +59,10 @@ def _contains(seq: list[str], sub: list[str]) -> bool:
     return n > 0 and any(seq[i:i + n] == sub for i in range(len(seq) - n + 1))
 
 
-def numbers(name: str) -> list[str]:
-    return [m.replace(".", "").replace(",", "") for m in _NUMBER.findall(name or "")]
-
-
-def char_sim(a: str, b: str) -> float:
-    return difflib.SequenceMatcher(a=norm(a), b=norm(b), autojunk=False).ratio()
+def fuzzy_score(a: str, b: str) -> float:
+    """Character similarity of two normalized names (difflib ratio, 0..1)."""
+    m = difflib.SequenceMatcher(a=a, b=b, autojunk=False)
+    return m.ratio()
 
 
 def parse_yes_no(text: str) -> bool | None:
@@ -91,11 +85,46 @@ def _changed_words(hunks: list[dict]) -> list[tuple[set, set]]:
     return out
 
 
+def _is_time(g_votes: Counter, value) -> bool:
+    v = parse_value(value)
+    return (v is not None and v[0] == "date") or (bool(g_votes) and g_votes.most_common(1)[0][0] == "time")
+
+
+def merge_nodes(graphs: list[EntityGraph], threshold: float = 0.95) -> dict:
+    """node -> representative, over every node of ``graphs`` (fuzzy > threshold
+    on normalized names; time names only identical; numbers must be equal)."""
+    values, info = {}, {}
+    for g in graphs:
+        for k in g.names:
+            info.setdefault(k, Counter()).update(g.votes.get(k, Counter()))
+            if k in g.values:
+                values.setdefault(k, g.values[k])
+    keys = sorted(info)
+    parent = {k: k for k in keys}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    is_time = {k: _is_time(Counter({t: n for t, n in info[k].items() if n > 0}), values.get(k)) for k in keys}
+    nums = {k: Counter(_NUMBER.findall(k)) for k in keys}
+    for i, a in enumerate(keys):
+        for b in keys[i + 1:]:
+            if is_time[a] or is_time[b] or nums[a] != nums[b]:
+                continue
+            m = difflib.SequenceMatcher(a=a, b=b, autojunk=False)
+            if m.real_quick_ratio() > threshold and m.quick_ratio() > threshold and m.ratio() > threshold:
+                parent[find(b)] = find(a)
+    return {k: find(k) for k in keys}
+
+
 def _node(g: EntityGraph, k: str) -> dict:
     value = parse_value(g.values.get(k))
     typ = {"date": "time", "number": "quantity"}.get(value[0]) if value else None
     return {"node": k, "name": g.names[k], "value": value, "type": typ or g.node_type(k),
-            "words": words(g.names[k]), "numbers": numbers(g.names[k]), "sections": g.secs.get(k, set())}
+            "words": words(g.names[k]), "numbers": Counter(_NUMBER.findall(k))}
 
 
 def _pair_type(ta, tb):
@@ -107,176 +136,166 @@ def _pair_type(ta, tb):
     return True, a or b
 
 
-def code_same(a: dict, b: dict) -> bool | None:
-    """Same meaning by code (dates, numbers, numbers in names), or None: ask the SLM."""
-    if a["value"] and b["value"]:
-        return compatible(a["value"], b["value"])
-    if a["numbers"] and b["numbers"]:
-        if Counter(a["numbers"]) != Counter(b["numbers"]):
-            return False
-        if norm(_NUMBER.sub(" ", a["name"])) == norm(_NUMBER.sub(" ", b["name"])):
-            return True
-    return None
-
-
 class SectionDiff:
-    """The graph diff of one changed section. Two rounds of yes/no questions:
-    entity_prompts() -> set_entity_answers() -> edge_prompts() ->
+    """The graph diff of one changed section: edge_prompts() ->
     set_edge_answers() -> findings()."""
 
     def __init__(self, g_old: EntityGraph, g_new: EntityGraph, old_section: str, new_section: str,
-                 hunks: list[dict], new_text: str, embed_fn, w_embed: float = 0.3, w_char: float = 0.7,
-                 w_neighbor: float = 0.5, pair_threshold: float = 0.6, edge_merge_threshold: float = 0.95,
-                 max_edges: int = 8):
-        self.g_old, self.g_new, self.hunks, self.new_text = g_old, g_new, hunks, new_text
-        self.old_section, self.new_section = old_section, new_section
-        self.embed_fn, self.edge_merge_threshold, self.max_edges = embed_fn, edge_merge_threshold, max_edges
+                 hunks: list[dict], new_text: str, embed_fn, node_merge_threshold: float = 0.95,
+                 edge_merge_threshold: float = 0.9, edge_ask_threshold: float = 0.8):
+        self.hunks, self.new_text, self.new_section = hunks, new_text, new_section
+        self.embed_fn, self.edge_merge_threshold, self.edge_ask_threshold = \
+            embed_fn, edge_merge_threshold, edge_ask_threshold
         self.changed = _changed_words(hunks)
-        self.eo = {k: _node(g_old, k) for k in g_old.names}
-        self.en = {k: _node(g_new, k) for k in g_new.names}
-        self.touch_o = {k: self._touched(e, "old") for k, e in self.eo.items()}
-        self.touch_n = {k: self._touched(e, "new") for k, e in self.en.items()}
-
-        # 1. merge: identical nodes, on the same footing on both sides (both in the
-        #    edited section, or both context only: an old commander still in the
-        #    vk infobox must not hide that the section now names another one)
-        in_o = {k: old_section in e["sections"] for k, e in self.eo.items()}
-        in_n = {k: new_section in e["sections"] for k, e in self.en.items()}
-        self.identical = {k: k for k in self.eo if k in self.en and in_o[k] == in_n[k]}
-        # 2. pair: mix score, one to one, between nodes of the edited section
-        rest_o = [k for k in self.eo if k not in self.identical and in_o[k]]
-        rest_n = [k for k in self.en if k not in self.identical and in_n[k]]
-        vec = self._embed_names(rest_o, rest_n)
-        cands = []
-        for a in rest_o:
-            na = g_old.neighbors(a)
-            for b in rest_n:
-                ok, t = _pair_type(self.eo[a]["type"], self.en[b]["type"])
-                if not ok:
-                    continue
-                c = char_sim(self.eo[a]["name"], self.en[b]["name"])
-                e = _dot(vec[("o", a)], vec[("n", b)]) if vec else c
-                nb = g_new.neighbors(b)
-                jac = len(na & nb) / len(na | nb) if na | nb else 0.0
-                score = w_embed * e + w_char * c + w_neighbor * jac
-                if score >= pair_threshold:
-                    cands.append((score, a, b, t))
-        self.pairs, used_o, used_n = [], set(), set()
-        for score, a, b, t in sorted(cands, key=lambda x: (-x[0], x[1], x[2])):
-            if a in used_o or b in used_n:
-                continue
-            used_o.add(a)
-            used_n.add(b)
-            self.pairs.append({"old": a, "new": b, "type": t, "score": round(score, 3), "same": None,
-                               "checked_by": None})
-        # 3. check: code first, the SLM for the rest
-        self.entity_jobs = []
-        for p in self.pairs:
-            a, b = self.eo[p["old"]], self.en[p["new"]]
-            if not (self.touch_o[p["old"]] or self.touch_n[p["new"]]):
-                continue                                   # not an edit: extraction wording only
-            if p["type"] not in TYPE_TO_LABEL:
-                continue                                   # no conflict label for this type
-            same = code_same(a, b)
-            if same is not None:
-                p["same"], p["checked_by"] = same, "code"
-            else:
-                self.entity_jobs.append(p)
-        self.edge_jobs = []
-        self.n_multi_edges = 0
+        # 1. merge nodes (inside and between the graphs), on normalized names
+        mapping = merge_nodes([g_old, g_new], node_merge_threshold)
+        self.n_fuzzy_merges = sum(1 for k, m in mapping.items() if k != m)
+        self.go, self.gn = g_old.remap(mapping), g_new.remap(mapping)
+        self.eo = {k: _node(self.go, k) for k in self.go.names}
+        self.en = {k: _node(self.gn, k) for k in self.gn.names}
+        self.kept = set(self.eo) & set(self.en)
+        self.touch_o = {k: self._touched(e["words"], "old") for k, e in self.eo.items()}
+        self.touch_n = {k: self._touched(e["words"], "new") for k, e in self.en.items()}
+        self._vec = self._embed_relations()
+        self.substitutions = self._substitutions()
+        self.edge_jobs, self.n_multi_edges, self._edge_groups = [], 0, []
 
     # ---- helpers ----
-    def _touched(self, e: dict, side: str) -> bool:
+    def _touched(self, ws: list[str], side: str) -> bool:
         k = 0 if side == "old" else 1
-        return any(_contains(words(h[side]), e["words"]) and set(e["words"]) & self.changed[i][k]
-                   for i, h in enumerate(self.hunks))
+        return any(_contains(words(h[side]), ws) and set(ws) & self.changed[i][k] for i, h in enumerate(self.hunks))
 
-    def _embed_names(self, rest_o, rest_n) -> dict:
-        if self.embed_fn is None or not rest_o or not rest_n:
+    def _embed_relations(self) -> dict:
+        if self.embed_fn is None:
             return {}
-        keys = [("o", k) for k in rest_o] + [("n", k) for k in rest_n]
-        names = [self.eo[k]["name"] if s == "o" else self.en[k]["name"] for s, k in keys]
-        return {key: _unit(v) for key, v in zip(keys, self.embed_fn(names))}
+        rels = list(dict.fromkeys(rel for g in (self.go, self.gn) for e in g.edges.values()
+                                  for _, rel, _ in e["items"]))
+        return {r: _unit(v) for r, v in zip(rels, self.embed_fn(rels))} if rels else {}
 
-    def _edge_lines(self, g: EntityGraph, k: str) -> str:
-        lines = []
-        for n in sorted(g.neighbors(k)):
-            for src, rel, _ in sorted(g.edge(k, n)["items"]):
-                a, b = (k, n) if src == k else (n, k)
-                lines.append(f"- {g.names[a]} — {rel} — {g.names[b]}")
-        return "\n".join(lines[:self.max_edges]) or "- (nothing else)"
+    def same_relation(self, r1: str, r2: str) -> float:
+        if canon_name(r1) == canon_name(r2):
+            return 1.0
+        return _dot(self._vec[r1], self._vec[r2]) if self._vec else 0.0
 
-    # ---- round 1: entity pairs ----
-    def entity_prompts(self, title: str) -> list[str]:
-        return [SAME_ENTITY_PROMPT.format(section=self.new_section, title=title, old=self.eo[p["old"]]["name"],
-                                          new=self.en[p["new"]]["name"], type=p["type"],
-                                          old_edges=self._edge_lines(self.g_old, p["old"]),
-                                          new_edges=self._edge_lines(self.g_new, p["new"]))
-                for p in self.entity_jobs]
+    @staticmethod
+    def _statements(g: EntityGraph, side: str):
+        """(x, y, source, relation, evidence) for every statement of every edge (x, y)."""
+        for (x, y), e in g.edges.items():
+            for src, rel, ev in e["items"]:
+                yield x, y, src, rel, ev
 
-    def set_entity_answers(self, answers: list) -> None:
-        for p, ans in zip(self.entity_jobs, answers):
-            p["same"], p["checked_by"] = (True if ans is None else ans), "slm"
-            p["unanswered"] = ans is None
-
-    # ---- round 2: statements between joined nodes ----
-    def edge_prompts(self, title: str) -> list[str]:
-        to_old = {b: a for a, b in self.identical.items()}
-        to_old.update({p["new"]: p["old"] for p in self.pairs if p["same"] is not False})
-        groups: dict[tuple, list] = {}
-        for side, g, m in (("old", self.g_old, None), ("new", self.g_new, to_old)):
-            for (x, y), e in g.edges.items():
-                if m is not None and (x not in m or y not in m):
+    # ---- substitution: same kept node, same relation, another end ----
+    def _substitutions(self) -> list[dict]:
+        old_only, new_only = set(self.eo) - self.kept, set(self.en) - self.kept
+        by_kept_new: dict[str, list] = {}
+        for x, y, src, rel, ev in self._statements(self.gn, "new"):
+            for u, kpt in ((x, y), (y, x)):
+                if u in new_only and kpt in self.kept:
+                    by_kept_new.setdefault(kpt, []).append((u, rel, src == u))
+        cands = []
+        for x, y, src, rel, ev in self._statements(self.go, "old"):
+            for t, kpt in ((x, y), (y, x)):
+                if t not in old_only or kpt not in self.kept:
                     continue
-                jx, jy = (x, y) if m is None else (m[x], m[y])
-                for src, rel, ev in e["items"]:
-                    groups.setdefault(tuple(sorted((jx, jy))), []).append(
-                        {"side": side, "src": src if m is None else m[src], "rel": rel, "evidence": ev,
-                         "sections": e["sections"], "names": (g.names[src], g.names[y if src == x else x])})
-        jobs = []
+                for u, rel2, u_is_src in by_kept_new.get(kpt, []):
+                    if (src == t) != u_is_src:
+                        continue
+                    if not (self.touch_o[t] or self.touch_n[u]):
+                        continue                                   # not an edit
+                    ok, typ = _pair_type(self.eo[t]["type"], self.en[u]["type"])
+                    if not ok:
+                        continue
+                    s = self.same_relation(rel, rel2)
+                    if s > self.edge_merge_threshold:
+                        cands.append((s, t, u, typ, kpt, rel, rel2))
+        out, used_t, used_u = [], set(), set()
+        for s, t, u, typ, kpt, rel, rel2 in sorted(cands, key=lambda c: (-c[0], c[1], c[2])):
+            if t in used_t or u in used_u:
+                continue
+            used_t.add(t)
+            used_u.add(u)
+            a, b = self.eo[t], self.en[u]
+            same = (compatible(a["value"], b["value"]) if a["value"] and b["value"] else False)
+            out.append({"old": t, "new": u, "type": typ, "same": same, "via": kpt, "relation": [rel, rel2],
+                        "relation_similarity": round(s, 3)})
+        return out
+
+    # ---- statements between two kept nodes ----
+    # cosine > edge_merge_threshold -> merged; edge_ask_threshold < cosine <=
+    # edge_merge_threshold -> one yes/no question (yes: merged); lower -> apart.
+    # Original and revised statements still apart at the end -> EVENT_CONFLICT.
+    def edge_prompts(self, title: str) -> list[str]:
+        groups: dict[tuple, list] = {}
+        for side, g in (("old", self.go), ("new", self.gn)):
+            for x, y, src, rel, ev in self._statements(g, side):
+                if x in self.kept and y in self.kept:
+                    other = y if src == x else x
+                    groups.setdefault((x, y), []).append(
+                        {"side": side, "src": src, "rel": rel, "evidence": ev,
+                         "names": (g.names[src], g.names[other])})
+        self._edge_groups, jobs = [], []
         for items in groups.values():
             if not {i["side"] for i in items} >= {"old", "new"}:
                 continue
-            vec = {}
-            if self.embed_fn is not None:
-                rels = list(dict.fromkeys(i["rel"] for i in items))
-                vec = {r: _unit(v) for r, v in zip(rels, self.embed_fn(rels))}
-
-            def sim(r1, r2):
-                return 1.0 if norm(r1) == norm(r2) else (_dot(vec[r1], vec[r2]) if vec else 0.0)
-
-            parent = list(range(len(items)))
-
-            def find(i):
-                while parent[i] != i:
-                    parent[i] = parent[parent[i]]
-                    i = parent[i]
-                return i
-
+            grp = {"items": items, "parent": list(range(len(items)))}
+            self._edge_groups.append(grp)
             for i in range(len(items)):
                 for j in range(i + 1, len(items)):
                     if items[i]["src"] == items[j]["src"] and \
-                            sim(items[i]["rel"], items[j]["rel"]) > self.edge_merge_threshold:
-                        parent[find(j)] = find(i)
-            merged: dict[int, list] = {}
-            for i, it in enumerate(items):
-                merged.setdefault(find(i), []).append(it)
-            if len(merged) > 1:
-                self.n_multi_edges += 1
-            only = {s: [grp[0] for grp in merged.values() if {i["side"] for i in grp} == {s}] for s in ("old", "new")}
-            if not only["old"] or not only["new"]:
-                continue
-            for o in only["old"]:
-                if not (self._edge_touched(o, "old") or any(self._edge_touched(n, "new") for n in only["new"])):
-                    continue                               # not an edit
-                if self.old_section not in o["sections"] and \
-                        not any(self.new_section in n["sections"] for n in only["new"]):
-                    continue                               # infobox context only
-                n = max(only["new"], key=lambda it: sim(o["rel"], it["rel"]))
-                jobs.append({"old": o, "new": n, "same": None})
+                            self.same_relation(items[i]["rel"], items[j]["rel"]) > self.edge_merge_threshold:
+                        self._union(grp, i, j)
+            old_only, new_only = self._apart(grp)
+            for o in old_only:
+                best = None
+                for n in new_only:
+                    s = self._group_similarity(grp, o, n)
+                    if self.edge_ask_threshold < s <= self.edge_merge_threshold and (best is None or s > best[0]):
+                        best = (s, n)
+                if best is None:
+                    continue
+                if not (self._group_touched(grp, o, "old") or self._group_touched(grp, best[1], "new")):
+                    continue                                   # not an edit
+                jobs.append({"group": grp, "old": o, "new": best[1], "similarity": round(best[0], 3), "same": None})
         self.edge_jobs = jobs
-        return [SAME_RELATION_PROMPT.format(section=self.new_section, title=title, old=self._statement(j["old"]),
-                                            new=self._statement(j["new"])) for j in jobs]
+        return [SAME_RELATION_PROMPT.format(section=self.new_section, title=title,
+                                            old=self._statement(j["group"]["items"][j["old"]]),
+                                            new=self._statement(j["group"]["items"][j["new"]])) for j in jobs]
+
+    @staticmethod
+    def _find(grp: dict, i: int) -> int:
+        parent = grp["parent"]
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def _union(self, grp: dict, i: int, j: int) -> None:
+        grp["parent"][self._find(grp, j)] = self._find(grp, i)
+
+    def _members(self, grp: dict) -> dict[int, list[int]]:
+        out: dict[int, list[int]] = {}
+        for i in range(len(grp["items"])):
+            out.setdefault(self._find(grp, i), []).append(i)
+        return out
+
+    def _apart(self, grp: dict) -> tuple[list[int], list[int]]:
+        """Roots of the merged statements that only the original / only the revision has."""
+        items, old_only, new_only = grp["items"], [], []
+        for root, ms in self._members(grp).items():
+            sides = {items[i]["side"] for i in ms}
+            if sides == {"old"}:
+                old_only.append(root)
+            elif sides == {"new"}:
+                new_only.append(root)
+        return old_only, new_only
+
+    def _group_similarity(self, grp: dict, a: int, b: int, same_direction: bool = True) -> float:
+        items, ms = grp["items"], self._members(grp)
+        return max((self.same_relation(items[i]["rel"], items[j]["rel"]) for i in ms[a] for j in ms[b]
+                    if not same_direction or items[i]["src"] == items[j]["src"]), default=-1.0)
+
+    def _group_touched(self, grp: dict, root: int, side: str) -> bool:
+        return any(self._edge_touched(grp["items"][i], side) for i in self._members(grp)[root])
 
     @staticmethod
     def _statement(it: dict) -> str:
@@ -284,7 +303,6 @@ class SectionDiff:
         return s + (f' (text: "{it["evidence"]}")' if it["evidence"] else "")
 
     def _edge_touched(self, it: dict, side: str) -> bool:
-        k = 0 if side == "old" else 1
         ev = words(it["evidence"])
         a, b = (words(n) for n in it["names"])
         for i, h in enumerate(self.hunks):
@@ -296,23 +314,43 @@ class SectionDiff:
         return False
 
     def set_edge_answers(self, answers: list) -> None:
+        """yes -> the two statements are merged; no -> they stay apart."""
         for j, ans in zip(self.edge_jobs, answers):
             j["same"] = True if ans is None else ans
             j["unanswered"] = ans is None
+            if j["same"]:
+                self._union(j["group"], j["old"], j["new"])
+
+    def _relation_conflicts(self) -> list[tuple]:
+        """(group, old root, new root) for original statements still apart from every revised one."""
+        out, self.n_multi_edges = [], 0
+        for grp in getattr(self, "_edge_groups", []):
+            if len(self._members(grp)) > 1:
+                self.n_multi_edges += 1
+            old_only, new_only = self._apart(grp)
+            if not old_only or not new_only:
+                continue
+            for o in old_only:
+                n = max(new_only, key=lambda r: self._group_similarity(grp, o, r, same_direction=False))
+                if self._group_touched(grp, o, "old") or self._group_touched(grp, n, "new"):
+                    out.append((grp, o, n))
+        return out
 
     # ---- labels ----
     def findings(self) -> list[dict]:
         out = []
-        for p in self.pairs:
-            if p["same"] is False:
-                out.append({"rule": f"pair_{p['checked_by']}", "label": f"{TYPE_TO_LABEL[p['type']]}_CONFLICT",
-                            "old": self.eo[p["old"]]["name"], "new": self.en[p["new"]]["name"], "type": p["type"],
-                            "score": p["score"]})
-        paired = set(self.identical) | {p["old"] for p in self.pairs}
+        for s in self.substitutions:
+            if s["same"]:
+                continue
+            label = f"{TYPE_TO_LABEL[s['type']]}_CONFLICT" if s["type"] in TYPE_TO_LABEL else None
+            out.append({"rule": "substitution" if label else "substitution_untyped", "label": label,
+                        "old": self.eo[s["old"]]["name"], "new": self.en[s["new"]]["name"], "type": s["type"],
+                        "via": self.eo[s["via"]]["name"], "relation": s["relation"]})
+        replaced = {s["old"] for s in self.substitutions}
         new_words = words(self.new_text)
         new_values = [e["value"] for e in self.en.values() if e["value"]]
         for k, e in self.eo.items():
-            if k in paired or not self.touch_o[k] or self.old_section not in e["sections"]:
+            if k in self.kept or k in replaced or not self.touch_o[k]:
                 continue
             still = (e["value"] is not None and any(compatible(e["value"], v) for v in new_values)) \
                 or _contains(new_words, e["words"])
@@ -323,21 +361,21 @@ class SectionDiff:
             for m in dict.fromkeys(_MARKER.findall(h["old"])):
                 if m not in self.new_text:
                     out.append({"rule": "citation", "label": "INFO_LOSS", "old": m, "new": None, "type": None})
-        for j in self.edge_jobs:
-            if j["same"] is False:
-                out.append({"rule": "relation", "label": "EVENT_CONFLICT", "old": self._statement(j["old"]),
-                            "new": self._statement(j["new"]), "type": "event"})
+        asked = {(id(j["group"]), j["old"], j["new"]): j for j in self.edge_jobs}
+        for grp, o, n in self._relation_conflicts():
+            j = asked.get((id(grp), o, n))
+            out.append({"rule": "relation_slm" if j else "relation", "label": "EVENT_CONFLICT",
+                        "old": self._statement(grp["items"][o]), "new": self._statement(grp["items"][n]),
+                        "type": "event", "similarity": round(self._group_similarity(grp, o, n, False), 3)})
         return out
 
     def stats(self) -> dict:
-        return {"old_nodes": len(self.eo), "new_nodes": len(self.en), "identical": len(self.identical),
-                "pairs": len(self.pairs),
-                "code_checks": sum(p["checked_by"] == "code" for p in self.pairs),
-                "slm_entity_checks": len(self.entity_jobs), "multi_edge_pairs": self.n_multi_edges,
-                "slm_edge_checks": len(self.edge_jobs),
-                "unanswered": sum(bool(p.get("unanswered")) for p in self.pairs)
-                + sum(bool(j.get("unanswered")) for j in self.edge_jobs)}
+        return {"old_nodes": len(self.eo), "new_nodes": len(self.en), "kept_nodes": len(self.kept),
+                "fuzzy_merges": self.n_fuzzy_merges, "substitutions": len(self.substitutions),
+                "substitutions_same_value": sum(bool(s["same"]) for s in self.substitutions),
+                "multi_edge_pairs": self.n_multi_edges, "slm_edge_checks": len(self.edge_jobs),
+                "unanswered": sum(bool(j.get("unanswered")) for j in self.edge_jobs)}
 
 
 def section_labels(findings: list[dict]) -> list[str]:
-    return list(dict.fromkeys(f["label"] for f in findings))
+    return list(dict.fromkeys(f["label"] for f in findings if f["label"]))

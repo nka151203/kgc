@@ -19,18 +19,29 @@ minirag/prompt.py and minirag/operate.py): the small LM only *extracts*.
               merged per endpoint pair, keeping all descriptions and keywords;
               entity nodes and edges are linked to the *section* nodes that
               mention them (MiniRAG links them to chunks; here the chunk is only
-              the unit read by the model). Merging inside one graph is by name
-              only: a time entity is one node only with the *identical* name
-              (no character may differ), any other entity with the same
-              normalized name. Nothing is merged by embedding or by value here:
-              old/new pairing and its meaning check are in kgc/graphdiff.py.
+              the unit read by the model). A node is keyed by its normalized
+              name (canon_name); nothing is merged by embedding, by value or by
+              the LM. Fuzzy merging of normalized names (> 0.95) is in
+              kgc/graphdiff.py.
 """
 from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
 
-from .graph import norm
+import unicodedata
+
+_CITE = re.compile(r"\[\^\d+\]")
+_PUNCT = re.compile(r"[^\w\s]|_", flags=re.UNICODE)
+
+
+def canon_name(text: str) -> str:
+    """The normalized name a node is known by: Unicode NFC, citation markers
+    and punctuation / symbols removed, whitespace collapsed, upper case.
+    Vietnamese tone marks are kept ("Hà" and "Hạ" are different names)."""
+    text = unicodedata.normalize("NFC", text or "")
+    text = _PUNCT.sub(" ", _CITE.sub(" ", text))
+    return re.sub(r"\s+", " ", text).strip().upper()
 
 TUPLE, RECORD, COMPLETE = "<|>", "##", "<|COMPLETE|>"
 ENTITY_TYPES = ("person", "location", "event", "time", "quantity", "other")
@@ -148,11 +159,8 @@ class EntityGraph:
 
     @staticmethod
     def key(ent: dict) -> str:
-        """Time entities: the exact name (whitespace aside); others: the normalized name."""
-        if ent.get("type") == "time":
-            exact = " ".join(ent["name"].split())
-            return f"time:{exact}" if exact else ""
-        return norm(ent["name"])
+        """The normalized name (canon_name): the same name is the same node."""
+        return canon_name(ent["name"])
 
     def add(self, ents: list[dict], rels: list[dict], section: str) -> None:
         """Records of one chunk of ``section``."""
@@ -161,7 +169,7 @@ class EntityGraph:
             k = self.key(e)
             if not k:
                 continue
-            local[norm(e["name"])] = k
+            local[canon_name(e["name"])] = k
             self.names.setdefault(k, e["name"])
             if e.get("type"):                                 # untyped (a fact's subject): no vote
                 self.votes[k][e["type"]] += 1
@@ -173,8 +181,8 @@ class EntityGraph:
                 self.desc[k].add(e["description"])
             self.secs[k].add(section)
         for r in rels:
-            a = local.get(norm(r["source"])) or norm(r["source"])
-            b = local.get(norm(r["target"])) or norm(r["target"])
+            a = local.get(canon_name(r["source"])) or canon_name(r["source"])
+            b = local.get(canon_name(r["target"])) or canon_name(r["target"])
             if not a or not b or a == b:
                 continue
             for k, name in ((a, r["source"]), (b, r["target"])):
@@ -191,6 +199,27 @@ class EntityGraph:
             if r.get("evidence"):
                 e["evidence"].add(r["evidence"])
             e["sections"].add(section)
+
+    def remap(self, mapping: dict) -> "EntityGraph":
+        """A copy with nodes merged by ``mapping`` (node -> representative)."""
+        g = EntityGraph()
+        for k, name in self.names.items():
+            m = mapping.get(k, k)
+            g.names.setdefault(m, name)
+            g.votes[m].update(self.votes[k])
+            if k in self.values:
+                g.values.setdefault(m, self.values[k])
+            g.desc[m] |= self.desc[k]
+            g.secs[m] |= self.secs[k]
+        for (a, b), e in self.edges.items():
+            ma, mb = mapping.get(a, a), mapping.get(b, b)
+            if ma == mb:
+                continue
+            m = g.edges.setdefault(tuple(sorted((ma, mb))), _new_edge())
+            for f in ("description", "keywords", "evidence", "sections"):
+                m[f] |= e[f]
+            m["items"] |= {(mapping.get(src, src), rel, ev) for src, rel, ev in e["items"]}
+        return g
 
     def node_type(self, node: str | None) -> str | None:
         """Majority vote over every mention (MiniRAG); None if never typed."""

@@ -106,17 +106,7 @@ def type_definitions() -> str:
 
 
 # ---- --label kg: yes/no meaning checks of the graph diff (kgc/graphdiff.py) ----
-# The small LM only answers yes or no; the label comes from the graph.
-
-SAME_ENTITY_PROMPT = """Two revisions of the section "{section}" of the Wikipedia article "{title}" were turned into knowledge graphs. The ORIGINAL mentions "{old}" and the REVISED mentions "{new}" in the same place of the graph.
-
-What the original graph states about "{old}":
-{old_edges}
-
-What the revised graph states about "{new}":
-{new_edges}
-
-Do "{old}" and "{new}" mean the same {type} (the same thing, only worded differently)? Answer only yes or no."""
+# The small LM only answers yes or no about two statements; the label comes from the graph.
 
 SAME_RELATION_PROMPT = """Two revisions of the section "{section}" of the Wikipedia article "{title}" relate the same two entities.
 

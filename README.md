@@ -22,7 +22,7 @@ CDC/
 │   ├── chunking.py           # cắt chunk theo token như MiniRAG (1200, chồng lấn 100)
 │   ├── facts.py              # trích fact (định dạng KGC cũ) -> node + cạnh của đồ thị
 │   ├── minirag.py            # đồ thị thực thể–section (gộp theo tên); record MiniRAG cho --extract records
-│   ├── graphdiff.py          # so hai đồ thị của chỗ sửa: ghép cặp, kiểm tra nghĩa, gộp cạnh -> nhãn
+│   ├── graphdiff.py          # so hai đồ thị của chỗ sửa: gộp node (fuzzy), gộp cạnh, thay thế -> nhãn
 │   ├── values.py             # so giá trị ngày / khoảng thời gian / số đã chuẩn hóa
 │   └── ...                   # graph.py, compare.py, extract.py, verify.py: cho --label llm
 ├── baseline/
@@ -165,7 +165,7 @@ Toàn bộ dữ liệu: 538 section có thay đổi, 535 request (3 section khô
 ## KGC: SLM chỉ trích xuất và trả lời có/không, đồ thị quyết định nhãn
 
 Mục tiêu là chạy được với **SLM**. WikiSTAR đưa nguyên section cũ và section mới vào một prompt, rồi bắt model vừa đọc vừa phân loại. Section càng dài thì việc này càng khó với model nhỏ. KGC chia việc ra:
-- SLM **trích fact** từ những đoạn ngắn, và trả lời **câu hỏi có/không** về một cặp thực thể hoặc một cặp câu;
+- SLM **trích fact** từ những đoạn ngắn, và trả lời **câu hỏi có/không** về một cặp câu;
 - **nhãn do phép so hai đồ thị quyết định**, không có lần gọi LLM nào để chọn nhãn.
 
 `kgc/run.py` nhận cùng đầu vào với WikiSTAR (`v0` và `vk`), dùng cùng bước ghép section, dự đoán đa nhãn như WikiSTAR, và được chấm bằng cùng bộ chấm. Cache LLM nằm ở `CDC/result/kgc/<model>/llm_cache.jsonl`, dùng chung cho mọi cấu hình. Kết quả nằm ở `CDC/result/kgc/<model>/kg[_noinfobox][_hunks][_records]/`.
@@ -183,24 +183,29 @@ Mục tiêu là chạy được với **SLM**. WikiSTAR đưa nguyên section c�
      ```
      `type` là `TIME/PERSON/LOCATION/QUANTITY/EVENT/OTHER`, định nghĩa bằng chính taxonomy. `value` là **giá trị chuẩn hóa** của ngày, khoảng thời gian và số (`kgc/values.py`). Code đổi mỗi fact thành phần tử của đồ thị: `subject` → node không có loại riêng (nhận loại khi là `object` của fact khác); `object` → node có `type` và `value`; `relation` → cạnh, giữ chiều và `evidence`; `time` (khi khác `object`) → node thời gian.
    - `--max-tokens` (8192) giới hạn mỗi câu trả lời. JSON bị cắt dở vẫn giữ các fact đã viết xong, fact lặp lại chỉ tính một lần. Ablation `--extract records`: định dạng record của MiniRAG (`kgc/minirag.py`).
-   - Node thực thể **nối với node section** nhắc đến nó. Trong một đồ thị, node **chỉ gộp theo tên**: TIME chỉ gộp khi tên **giống hệt** (lệch một ký tự là hai node), loại khác gộp khi tên chuẩn hóa giống nhau. Không gộp theo embedding hay theo giá trị: trước đây ngưỡng 0,9 gộp cả "Sư đoàn 304" với "Sư đoàn 308".
-4. **So hai đồ thị** (`kgc/graphdiff.py`):
-   - **Gộp node giống hệt** giữa hai bên, không cần kiểm tra.
-   - **Ghép cặp** các node còn lại, một đổi một (tham lam), giữa hai node cùng loại (hoặc một bên chưa có loại / `other`):
-     `mix = --w-embed (0,3) × cosine embedding + --w-char (0,7) × độ giống ký tự + --w-neighbor (0,5) × độ giống hàng xóm (Jaccard)`, cần `≥ --pair-threshold` (0,6). Điểm này **chỉ dùng để ghép**, không quyết định nghĩa. Node có số (ngoài TIME) không bao giờ tự gộp: chúng chỉ được ghép rồi kiểm tra.
-   - **Kiểm tra nghĩa** của mỗi cặp mà diff chạm tới (chữ của nó bị đổi):
-     - **code** so ngày, khoảng thời gian, số (giá trị chuẩn hóa) và số nằm trong tên (`Sư đoàn 304` ≠ `Sư đoàn 308`);
-     - cặp còn lại: **1 câu hỏi có/không cho SLM**, "có cùng nghĩa không?", kèm các cạnh của hai node trong hai đồ thị (`--max-edges` 8).
-   - **Gộp cạnh**: nối hai đồ thị qua các cặp cùng nghĩa. Giữa hai node, các câu cùng chiều có quan hệ giống nhau (cosine > `--edge-merge-threshold` 0,95) được gộp. Nếu vẫn còn **một câu chỉ có ở bản cũ và một câu chỉ có ở bản mới**, đây là dấu hiệu mạnh của conflict: SLM được hỏi có/không hai câu có cùng nghĩa không ("A giết B" và "A không giết B" có cosine cao nhưng trái nghĩa).
+   - Node thực thể **nối với node section** nhắc đến nó. Mỗi node mang **tên chuẩn hóa** (`kgc/minirag.py`, `canon_name`): chuẩn hóa Unicode, bỏ dấu câu và ký tự đặc biệt, gộp dấu cách, viết hoa toàn bộ. Dấu tiếng Việt được giữ ("Hà" khác "Hạ"). Cùng tên chuẩn hóa là cùng node.
+4. **So hai đồ thị** (`kgc/graphdiff.py`). Phần gộp chỉ dựa vào fact thật: **không embedding, không hỏi SLM khi gộp node**.
+   - **Gộp node** (trong một đồ thị và giữa hai đồ thị): hai tên chuẩn hóa gộp khi `fuzzy_score` (tỉ lệ giống ký tự của difflib) `> --node-merge-threshold` (0,95). Ngoại lệ: tên TIME chỉ gộp khi giống hệt; tên có số chỉ gộp khi các số trùng nhau (`SƯ ĐOÀN 304` và `SƯ ĐOÀN 308` luôn là hai node). Tên dài sai đúng một ký tự (khoảng 0,97) gộp được; `304`/`308` (0,909) thì không.
+   - **Gộp cạnh**: đây là **chỗ duy nhất dùng embedding**. Giữa hai node có ở cả hai bản, so từng đôi câu **cùng chiều** theo cosine của hai cụm quan hệ (giống hệt sau chuẩn hóa thì tính là 1):
+
+     | Cosine | Làm gì |
+     |---|---|
+     | `> --edge-merge-threshold` (0,9) | gộp luôn |
+     | từ `--edge-ask-threshold` (0,8) đến 0,9 | **1 câu hỏi có/không cho SLM**, "hai câu có cùng nghĩa không?": có → gộp, không → giữ riêng |
+     | `≤ 0,8`, hoặc khác chiều | không gộp |
+   - **Đọc thay đổi**, chỉ ở những chỗ diff đổi chữ:
+     - **thay thế**: một node chỉ có ở bản cũ (T) và một node chỉ có ở bản mới (U) cùng nối với **một node giữ nguyên, bằng cùng quan hệ** (cùng chiều, cosine > 0,9; không hỏi SLM). Nghĩa là U đã thay chỗ T. Code so giá trị chuẩn hóa (ngày, số, khoảng thời gian): tương thích thì chỉ là viết lại (`3 May 1901` → `3/5/1901`), không thì là conflict theo loại của T/U;
+     - **hai câu giữa cùng hai node giữ nguyên** vẫn tách sau khi gộp cạnh (một câu chỉ có ở bản cũ, một câu chỉ có ở bản mới), ở chỗ diff đổi chữ: quan hệ đã đổi. Câu hỏi có/không ở bước gộp cạnh là **câu hỏi duy nhất** gửi cho SLM sau bước trích;
+     - **xóa**: node chỉ có ở bản cũ, không bị thay, và section mới không còn nhắc tới.
 
    | Kết quả so | Nhãn |
    |---|---|
-   | cặp khác nghĩa (code hoặc SLM nói "không") | `{TIME, PERSON, LOCATION, QUANTITY, EVENT}_CONFLICT` theo loại của cặp |
-   | hai câu giữa cùng hai node khác nghĩa | `EVENT_CONFLICT` |
-   | node cũ không ghép được và section mới không còn nhắc tới, hoặc mất dấu `[^N]` | `INFO_LOSS` |
-   | mọi cặp cùng nghĩa, không mất thông tin | `NO_CHANGE` → `PARAPHRASE` |
+   | thay thế, giá trị khác | `{TIME, PERSON, LOCATION, QUANTITY, EVENT}_CONFLICT` theo loại của node |
+   | hai câu giữa cùng hai node vẫn tách sau khi gộp cạnh (cosine ≤ 0,8, khác chiều, hoặc SLM nói "không") | `EVENT_CONFLICT` |
+   | node cũ không bị thay và section mới không còn nhắc tới, hoặc mất dấu `[^N]` | `INFO_LOSS` |
+   | không có gì ở trên | `NO_CHANGE` → `PARAPHRASE` |
 
-   Câu trả lời không có "yes"/"no" được tính là "cùng nghĩa" và được đếm (`unanswered`).
+   Thay thế mà cả hai node đều chưa có loại (thường là `subject` được viết lại) không có nhãn, và cũng không bị tính là INFO_LOSS (luật `substitution_untyped`). Câu trả lời không có "yes"/"no" được tính là "cùng nghĩa" và được đếm (`unanswered`).
 5. **Nhãn của section**: giữ mọi nhãn khác nhau (đa nhãn), rồi chiếu xuống đoạn như WikiSTAR.
 
 Tri thức về nhãn chỉ gồm ánh xạ của taxonomy. Không có luật riêng cho ngôn ngữ, lĩnh vực hay dataset, và không có ví dụ lấy từ dataset trong prompt.
@@ -225,8 +230,8 @@ python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg/metrics.json
 
 Tuỳ chọn: `--no-infobox`, `--edit-scope` (`section`/`hunks`), `--extract` (`facts`/`records`). Siêu tham số:
 - trích xuất: `--max-tokens` (8192; 0 = mặc định của server), `--chunk-tokens` (1200) và `--chunk-overlap` (100) của MiniRAG;
-- ghép cặp: `--w-embed` (0,3), `--w-char` (0,7), `--w-neighbor` (0,5), `--pair-threshold` (0,6);
-- cạnh và câu hỏi: `--edge-merge-threshold` (0,95), `--check-max-tokens` (16, trần của mỗi câu trả lời có/không), `--max-edges` (8);
+- gộp node: `--node-merge-threshold` (0,95, fuzzy score trên tên chuẩn hóa);
+- cạnh và câu hỏi: `--edge-merge-threshold` (0,9, gộp luôn), `--edge-ask-threshold` (0,8, từ đây đến 0,9 thì hỏi SLM), `--check-max-tokens` (16, trần của mỗi câu trả lời có/không);
 - linker (giống WikiSTAR): `--title-threshold`, `--content-threshold`, `--lookback`.
 
 Chỉ dùng cho `--label llm`: `--context`, `--alias-threshold`, `--top-k`, `--max-candidates`, `--sim-threshold`.
@@ -240,7 +245,7 @@ Chỉ dùng cho `--label llm`: `--context`, `--alias-threshold`, `--top-k`, `--m
 | Trước đây: KG cả bài v0 (dựng lại cho mỗi cặp) | 4.047 | 1.554 | 5,05 triệu | 2,78 triệu |
 | WikiSTAR | 538 request phân loại | 538 | – | – |
 
-Thêm vào đó là các **câu hỏi có/không**, mỗi câu khoảng 150–400 token input, output tối đa `--check-max-tokens` (16) token. Số câu hỏi chỉ biết sau khi trích, và được in ở báo cáo (`checks: ... yes/no questions`).
+Thêm vào đó là các **câu hỏi có/không về hai câu**, mỗi câu khoảng 150–400 token input, output tối đa `--check-max-tokens` (16) token. Số câu hỏi chỉ biết sau khi trích, và được in ở báo cáo (`yes/no questions to the SLM`). Chỉ cặp câu có cosine trong khoảng 0,8–0,9 mới được hỏi, nên số câu hỏi phụ thuộc vào mô hình embedding.
 
 So với KG cả bài, KGC trích ít văn bản hơn khoảng 2,6 lần, nên token output (phần làm SLM chạy lâu) giảm tương ứng. Infobox làm mỗi prompt dài thêm khoảng 700 token input, nhưng không thêm output.
 
@@ -261,8 +266,8 @@ python CDC/kgc/run.py --limit-docs 10 --extract records  # record MiniRAG
 So `output tokens per request` và `answers_at_max_tokens` của hai lần chạy (in ở cuối, hoặc dùng `--eval-only` với hai file `metrics.json`).
 
 **Đánh giá**: dùng bộ chấm chuẩn giống WikiSTAR. Phần chẩn đoán (`kgc/evaluate.py`) in ra:
-- số node của hai bên, số node giống hệt, số cặp ghép bằng mix score; số cặp kiểm tra bằng code, số câu hỏi có/không (thực thể, quan hệ), số câu trả lời không có yes/no, số cặp node còn nhiều câu sau khi gộp cạnh;
-- mỗi luật (`pair_code`, `pair_slm`, `relation`, `removal`, `citation`) cho ra bao nhiêu phát hiện, bao nhiêu nhãn trong đó là nhãn gold của section, và phân bố nhãn;
+- số node của hai bên, số node có ở cả hai bên, số tên gộp bằng fuzzy score; số thay thế (và số thay thế cùng giá trị); số câu hỏi có/không, số câu trả lời không có yes/no, số cặp node còn nhiều câu sau khi gộp cạnh;
+- mỗi luật (`substitution`, `substitution_untyped`, `relation` (tách vì cosine thấp hoặc khác chiều), `relation_slm` (SLM nói "không"), `removal`, `citation`) cho ra bao nhiêu phát hiện, bao nhiêu nhãn trong đó là nhãn gold của section, và phân bố nhãn;
 - với đoạn contradiction và INFO_LOSS: section có được gửi không, có phát hiện không, có đúng nhãn không;
 - số đoạn PARAPHRASE mà section không có phát hiện nào.
 
