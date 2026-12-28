@@ -80,7 +80,7 @@ from common.evaluate import evaluate, gold_units  # noqa: E402
 from common.llm import ChatLLM, Embedder, embedding_configured, llm_configured, load_env  # noqa: E402
 from common.data import load_annotations, v0_units  # noqa: E402
 from common.sections import (NO_CHANGE, extract_sections_with_content, paragraph_section,  # noqa: E402
-                             project_to_paragraphs, read_revision, section_of, section_pairs)
+                             project_to_paragraphs, read_revision, section_of, section_pairs, LINKERS)
 from kgc.compare import (ContextKG, candidates, edited_values, embed_strings_for_pairs,  # noqa: E402
                          parse_pairs, table_facts)
 from kgc.evaluate import diagnostics, graph_diagnostics, print_report  # noqa: E402
@@ -127,7 +127,7 @@ def run_llm(args, annotations, doc_keys, titles, out_dir):
 
     # ---- 1. WikiSTAR fetch + linking (common/sections.py) -> section pairs; sentence diff ----
     units, sections = section_pairs(args.data, doc_keys, args.versions, embedder, args.title_threshold,
-                                    args.content_threshold, args.lookback)
+                                    args.content_threshold, args.lookback, args.linker)
     for u in units:
         u["hunks"] = hunks(u["old"], u["new"]) if u["old"] is not None else []
         u["hunks_text"] = render_hunks(u["hunks"])
@@ -318,7 +318,7 @@ def run_llm(args, annotations, doc_keys, titles, out_dir):
         "request_failures": n_request_fail,
         "params": {k: getattr(args, k) for k in ("label", "context", "max_candidates", "top_k", "sim_threshold",
                                                  "alias_threshold", "no_embed", "title_threshold",
-                                                 "content_threshold", "lookback")},
+                                                 "content_threshold", "lookback", "linker")},
     }
     report["llm_usage"] = llm.usage.to_dict()
     (run_dir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -355,7 +355,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
 
     # ---- 1. WikiSTAR fetch + linking -> section pairs; sentence diff ----
     units, sections = section_pairs(args.data, doc_keys, args.versions, embedder, args.title_threshold,
-                                    args.content_threshold, args.lookback)
+                                    args.content_threshold, args.lookback, args.linker)
     for u in units:
         u["hunks"] = hunks(u["old"], u["new"]) if u["old"] is not None else []
     with_hunks = [u for u in units if u["hunks"]]
@@ -536,7 +536,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
                                                  "chunk_overlap", "node_merge_threshold", "edge_merge_threshold",
                                                  "edge_ask_threshold",
                                                  "check_max_tokens", "no_embed", "title_threshold",
-                                                 "content_threshold", "lookback")},
+                                                 "content_threshold", "lookback", "linker")},
     }
     report["llm_usage"] = llm.usage.to_dict()
     (run_dir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -615,6 +615,9 @@ def main():
     ap.add_argument("--title-threshold", type=float, default=0.8, help="WikiSTAR linker")
     ap.add_argument("--content-threshold", type=float, default=0.99, help="WikiSTAR linker")
     ap.add_argument("--lookback", type=int, default=1000, help="WikiSTAR linker")
+    ap.add_argument("--linker", choices=LINKERS, default="strict",
+                    help="section mapping, the same for every method: strict (default; exact title first, "
+                         "number guard, best candidate) or wikistar (WikiSTAR FlexibleRevisionLinker as is)")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--eval-only", type=Path, metavar="METRICS_JSON")
     args = ap.parse_args()

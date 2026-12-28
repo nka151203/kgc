@@ -26,9 +26,17 @@ Ported line-for-line (the originals import pandas/spaCy, which this env lacks):
   * section-change loop of fetch/revision_history.py      } in common/sections.py,
   * FlexibleRevisionLinker (thresholds 0.8 / 0.99,        } shared with diff_llm
     lookback 1000, (Top) rule, same-revision skip,        } and KGC so that every
-    first match wins)                                     } method gets the same pairs
+    first match wins): --linker wikistar                  } method gets the same pairs
   * generate_prompts_from_flexible_linking (first-time vs compare decision)
   * create_taxonomy (csv module instead of pandas, same dict)
+Changed by default (--linker strict, every method; --linker wikistar restores it):
+  * the linker takes the same title first, keeps titles that still exist in vk
+    for their own section, does not match titles whose numbers differ, and takes
+    the best candidate instead of the first. With the history [v0, vk] all v0
+    sections have the same time, so WikiSTAR's "first match walking back" picks
+    the section nearest the end of the article: 29 / 538 changed sections of the
+    HKGC data got a wrong previous section ("Đợt 3" -> "Đợt 4"). Prompts, parser
+    and taxonomy are unchanged.
 Adapted, because the data/infra differ:
   * headings: Markdown ``#`` lines instead of wikitext ``== ==`` lines
     (level = number of ``#`` - 1, same ``split("/")[0]`` title rule).
@@ -86,7 +94,7 @@ sys.path.insert(0, str(CDC_DIR))
 from common.evaluate import evaluate, gold_units, print_standard_report  # noqa: E402
 from common.llm import (ChatLLM, Embedder, embedding_configured, llm_configured,  # noqa: E402
                         load_env, print_llm_usage)
-from common.sections import (CHANGED_CONTENT, NO_CHANGE, link_sections,  # noqa: E402
+from common.sections import (CHANGED_CONTENT, LINKERS, NO_CHANGE, link_sections,  # noqa: E402
                              project_to_paragraphs)
 from wikistar_src.create_prompt import create_prompt, create_prompt_for_first_time_section  # noqa: E402
 from wikistar_src.parsers import parse_prompt as _ws_parse_prompt  # noqa: E402
@@ -200,6 +208,9 @@ def main():
     ap.add_argument("--title-threshold", type=float, default=0.8)
     ap.add_argument("--content-threshold", type=float, default=0.99)
     ap.add_argument("--lookback", type=int, default=1000)
+    ap.add_argument("--linker", choices=LINKERS, default="strict",
+                    help="section mapping, the same for every method: strict (default; exact title first, "
+                         "number guard, best candidate) or wikistar (WikiSTAR FlexibleRevisionLinker as is)")
     ap.add_argument("--dry-run", action="store_true", help="build prompts only, no LLM calls")
     ap.add_argument("--lenient-parse", action="store_true",
                     help="deviation from WikiSTAR: retry parsing on the last {...} block")
@@ -248,7 +259,8 @@ def main():
         for ver in args.versions:
             # fetch + linking (common/sections.py, shared with the other methods)
             linked, sections[(doc_key, "v0")], sections[(doc_key, ver)] = link_sections(
-                args.data, doc_key, ver, embed_fn, args.title_threshold, args.content_threshold, args.lookback)
+                args.data, doc_key, ver, embed_fn, args.title_threshold, args.content_threshold, args.lookback,
+                args.linker)
             for row in linked:
                 add_prompt(row, titles[doc_key], taxonomy, taxonomy_first_time)
                 row["doc_key"], row["version"] = doc_key, ver
@@ -333,7 +345,7 @@ def main():
         "versions": args.versions, "docs": len(doc_keys), "sections_sent": len(all_rows),
         "match_types": dict(match_stats), "parse_failures": n_parse_fail, "request_failures": n_request_fail,
         "lenient_parse": args.lenient_parse, "single_label": args.single_label, "title_threshold": args.title_threshold,
-        "content_threshold": args.content_threshold, "lookback": args.lookback,
+        "content_threshold": args.content_threshold, "lookback": args.lookback, "linker": args.linker,
     }
     report["llm_usage"] = llm.usage.to_dict()
     (run_dir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

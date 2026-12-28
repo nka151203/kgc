@@ -11,7 +11,7 @@ CDC/
 │   ├── llm.py                # client LLM/embedding dùng chung + đếm request/token
 │   ├── evaluate.py           # chấm điểm chuẩn theo annotation HKGC (mọi phương pháp)
 │   ├── parse.py              # chia đoạn đúng như HKGC (+ bảng, infobox)
-│   ├── sections.py           # ghép section của WikiSTAR (fetch + linker) + chiếu nhãn xuống đoạn
+│   ├── sections.py           # ghép section (fetch + linker strict / WikiSTAR gốc) + chiếu nhãn xuống đoạn
 │   ├── data.py               # đọc annotation, các đơn vị của bài gốc
 │   ├── length_analysis.py    # điểm theo độ dài section, cho mọi phương pháp
 │   ├── diff.py               # diff mức câu: hunk + từ bị đổi (diff+LLM và KGC dùng chung)
@@ -60,7 +60,7 @@ EMBEDDING_API_KEY=sk-...
 
 ## Baseline WikiSTAR
 
-Chạy pipeline WikiSTAR (fetch → linking → prompt → LLM) trên từng cặp `(v0, vk)`, mặc định `vk ∈ {v1, v2, v3}`. Prompt, parser và logic giữ nguyên WikiSTAR; nhãn dùng của HKGC. Chi tiết những gì giữ nguyên và những gì phải đổi nằm ở docstring đầu file `baseline/wikistar/run.py`.
+Chạy pipeline WikiSTAR (fetch → linking → prompt → LLM) trên từng cặp `(v0, vk)`, mặc định `vk ∈ {v1, v2, v3}`. Prompt, parser và logic giữ nguyên WikiSTAR; nhãn dùng của HKGC. Riêng bước ghép section mặc định dùng linker cải tiến chung cho mọi phương pháp (`--linker wikistar` để dùng linker gốc). Chi tiết những gì giữ nguyên và những gì phải đổi nằm ở docstring đầu file `baseline/wikistar/run.py`.
 
 Chạy từ thư mục cha của `CDC/` (hoặc đổi đường dẫn cho phù hợp):
 
@@ -88,6 +88,7 @@ Các tuỳ chọn hay dùng:
 | `--single-label` | tắt | mỗi section chỉ giữ nhãn đầu tiên trong câu trả lời của model (prompt không đổi); kết quả ghi vào `<model>/single_label/` |
 | `--lenient-parse` | tắt | parse lại theo khối `{...}` cuối nếu parser WikiSTAR thất bại (**lệch khỏi WikiSTAR**, chỉ dùng để so sánh) |
 | `--title-threshold` / `--content-threshold` / `--lookback` | `0.8` / `0.99` / `1000` | ngưỡng linking của WikiSTAR |
+| `--linker` | `strict` | `strict`: linker cải tiến, dùng chung cho mọi phương pháp; `wikistar`: `FlexibleRevisionLinker` đúng như WikiSTAR (xem *Ghép section*) |
 
 Response của LLM được cache trong `llm_cache.jsonl`. Chạy lại cùng model sẽ không gọi lại LLM (embedding thì vẫn gọi).
 
@@ -136,14 +137,23 @@ HKGC có 13 dòng gán nhãn conflict nhưng `text_old == text_new` (12 dòng th
 
 ## Ghép section (dùng chung cho mọi phương pháp)
 
-Cả ba phương pháp (WikiSTAR, diff + LLM, KGC) xử lý **cùng các cặp section**, do cùng một đoạn code tạo ra: `common/sections.py`, bản port bước *fetch* và `FlexibleRevisionLinker` của WikiSTAR.
+Cả ba phương pháp (WikiSTAR, diff + LLM, KGC) xử lý **cùng các cặp section**, do cùng một đoạn code tạo ra: `common/sections.py`, bản port bước *fetch* và `FlexibleRevisionLinker` của WikiSTAR, cộng một linker cải tiến. Cờ `--linker` (cùng giá trị cho mọi phương pháp) chọn linker.
 
 - **Fetch:** tách v0 và vk thành section theo heading. Chỉ giữ section của vk có nội dung khác v0, hoặc có tên mới.
-- **Linking:** với mỗi section của vk, tìm section trước đó theo tên (Levenshtein ≥ 0.8) **hoặc** nội dung (cosine embedding ≥ 0.99). Bước này **không dùng LLM**; nó chỉ cần model embedding (`EMBEDDING_*`), và lượt gọi embedding không tính vào chi phí LLM. Trên HKGC, 538/538 section được ghép theo tên.
+- **Linking:** với mỗi section của vk, tìm section trước đó theo tên (Levenshtein ≥ 0.8) **hoặc** nội dung (cosine embedding ≥ 0.99). Bước này **không dùng LLM**; nó chỉ cần model embedding (`EMBEDDING_*`), và lượt gọi embedding không tính vào chi phí LLM.
+  - `--linker wikistar`: đúng như WikiSTAR. Duyệt ngược các section trước đó, **lấy section đầu tiên vượt một trong hai ngưỡng**. Với lịch sử thật nhiều revision, section đầu tiên gặp thường là bản gần nhất của chính nó. Với lịch sử chỉ gồm `[v0, vk]`, mọi section v0 cùng một thời điểm, nên section đầu tiên gặp là section **gần cuối bài nhất**: 29/538 section có thay đổi của HKGC bị ghép nhầm sang section khác tên, dù HKGC không đổi tên section nào ("Đợt 3" → "Đợt 4", vì 1 − 1/5 = 0,8; "Ngày 18" → "Ngày 28"; "Quân Giải phóng miền Nam Việt Nam" → "Phía Quân Giải phóng miền Nam Việt Nam"). Cặp ghép nhầm có 100% số câu nằm trong diff.
+  - `--linker strict` (**mặc định**, `StrictRevisionLinker`): cùng hai ngưỡng của WikiSTAR, thêm bốn luật: (1) section trước có **tên trùng hoàn toàn** được lấy trước; (2) section trước mà tên của nó **vẫn còn trong vk** thuộc về section cùng tên đó, không ghép cho section khác; (3) hai tên có **số khác nhau** không được ghép theo tên; (4) trong các ứng viên vượt ngưỡng, lấy **ứng viên tốt nhất** (cả hai > nội dung > tên, rồi độ giống cao hơn) thay vì ứng viên đầu tiên. Section bị đổi tên vẫn ghép được theo tên gần giống (≥ 0,8) hoặc theo nội dung giữ nguyên (≥ 0,99).
+
+  | Linker | Ghép đúng (bên cũ chứa đúng đoạn v0) | Ghép sang section khác tên |
+  |---|---|---|
+  | `wikistar` | 509/538 | 29 |
+  | `strict` | **538/538** | **0** |
+
+  Với WikiSTAR, chỉ đúng 29 prompt đó thay đổi; mọi prompt khác giữ nguyên từng byte. Prompt, parser và taxonomy của WikiSTAR không đổi. Cache LLM dùng chung, nên chạy lại với `--linker wikistar` để có lại kết quả cũ không tốn request mới (thư mục kết quả giống nhau, nên lần chạy sau ghi đè lần trước; `metrics.json` ghi `linker`).
 - Section không tìm được section trước → `NO_CHANGE`. WikiSTAR cũng chỉ có thể ra nhãn này, vì taxonomy cho section mới là rỗng.
 - **Chiếu nhãn xuống đoạn** (`project_to_paragraphs`, giống nhau cho cả ba): đoạn không đổi → `NONE`; đoạn có đổi → nhãn conflict của section, hoặc `PARAPHRASE` nếu section là `NO_CHANGE`.
 
-Vì cùng bước ghép và cùng cách chiếu nhãn, **trần điểm khi LLM đúng hoàn toàn ở mức section là như nhau** cho cả ba phương pháp (micro-F1 conflict 0.973, xem *Cách WikiSTAR được chấm*). Muốn cải thiện bước ghép thì sửa `common/sections.py`, cả ba phương pháp sẽ đổi theo.
+Vì cùng bước ghép và cùng cách chiếu nhãn, **trần điểm khi LLM đúng hoàn toàn ở mức section là như nhau** cho cả ba phương pháp (micro-F1 conflict 0.973, xem *Cách WikiSTAR được chấm*). Muốn cải thiện bước ghép thì sửa `common/sections.py`, cả ba phương pháp sẽ đổi theo. Còn 3 đoạn gold không đặt được vào section nào: văn bản của chúng trong annotation đã được HKGC chuẩn hoá (bỏ định dạng markdown), nên không khớp nguyên văn với section; lỗi này ở bước chiếu nhãn, như nhau cho mọi phương pháp.
 
 ## Baseline đối chứng: diff + LLM (không KG)
 
@@ -174,7 +184,7 @@ Mục tiêu là chạy được với **SLM**. WikiSTAR đưa nguyên section c�
 
 **Pipeline** (`--label kg`, mặc định), cho mỗi cặp `(v0, vk)`:
 
-1. **Ghép section** (`common/sections.py`): giống WikiSTAR, cho ra các section có thay đổi của vk kèm section trước đó.
+1. **Ghép section** (`common/sections.py`, `--linker strict` mặc định, giống mọi phương pháp): cho ra các section có thay đổi của vk kèm section trước đó.
 2. **Diff câu** (`common/diff.py`): các *hunk* (câu cũ, câu mới). Không còn hunk → `NO_CHANGE`.
 3. **Hai đồ thị nhỏ cho mỗi chỗ sửa**: chỉ dựng đồ thị cho **các câu bị sửa của hai section có diff**, không dựng KG cho cả bài v0.
    - **Trích chung hai bên** (`kgc/joint.py`, `--edit-scope joint`, mặc định): **1 request cho mỗi section bị sửa** chứa các câu bị sửa của *cả* bản cũ (ORIGINAL) lẫn bản mới (REVISED), cộng `--context-sentences` (1) câu không đổi trước và sau mỗi chỗ sửa làm ngữ cảnh (không trích fact từ câu ngữ cảnh). SLM liệt kê fact của từng bên trong cùng một câu trả lời và **dùng cùng một tên cho cùng một thực thể, cùng một cách viết cho quan hệ cùng nghĩa**; cái gì khác (ngày, số, tên, nơi, phủ định, hành động) thì chép đúng như mỗi bên viết. SLM không so sánh và không gán nhãn. Lý do: khi trích hai bên ở hai lần gọi riêng, SLM đặt tên khác nhau cho cùng một thứ, nên chỉ khoảng 35% node cũ tìm được node tương ứng ở bản mới (qwen36_a3b), và luật thay thế không có node neo để so.
@@ -244,13 +254,13 @@ python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg_joint/metrics.json
 cp CDC/kgc/config.py my_config.py      # sửa vài dòng trong bản copy
 python CDC/kgc/run.py --config my_config.py
 ```
-Tên không có trong `kgc/config.py` sẽ bị báo lỗi, để tránh gõ sai. `metrics.json` ghi file config (`run.config`) và mọi giá trị đã dùng (`run.params`). Ba ngưỡng của linker WikiSTAR (`--title-threshold`, `--content-threshold`, `--lookback`) **không** nằm trong config: chúng phải giống nhau cho mọi phương pháp để tất cả cùng phân loại một tập cặp section.
+Tên không có trong `kgc/config.py` sẽ bị báo lỗi, để tránh gõ sai. `metrics.json` ghi file config (`run.config`) và mọi giá trị đã dùng (`run.params`). Linker (`--linker`) và ba ngưỡng của nó (`--title-threshold`, `--content-threshold`, `--lookback`) **không** nằm trong config: chúng phải giống nhau cho mọi phương pháp để tất cả cùng phân loại một tập cặp section.
 
 Tuỳ chọn: `--no-infobox`, `--edit-scope` (`joint`/`section`/`hunks`), `--extract` (`facts`/`records`). Siêu tham số (tên trong `kgc/config.py` viết hoa, cờ tương ứng viết thường có gạch ngang):
 - trích xuất: `--max-tokens` (8192; 0 = mặc định của server), `--chunk-tokens` (1200: chunk MiniRAG, và với trích chung là số token văn bản tối đa của một request), `--chunk-overlap` (100), `--context-sentences` (1, trích chung);
 - gộp node: `--node-merge-threshold` (0,95, fuzzy score trên tên chuẩn hóa);
 - cạnh và câu hỏi: `--edge-merge-threshold` (0,95, gộp luôn), `--edge-ask-threshold` (0,75, từ đây đến 0,95 thì hỏi SLM), `--check-max-tokens` (16, trần của mỗi câu trả lời có/không);
-- linker (giống WikiSTAR): `--title-threshold`, `--content-threshold`, `--lookback`.
+- linker (giống mọi phương pháp): `--linker` (`strict`/`wikistar`), `--title-threshold`, `--content-threshold`, `--lookback`.
 
 Chỉ dùng cho `--label llm`: `--context`, `--alias-threshold`, `--top-k`, `--max-candidates`, `--sim-threshold`.
 

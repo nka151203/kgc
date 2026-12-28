@@ -43,7 +43,7 @@ from common.labels import render_definitions  # noqa: E402
 from common.llm import (ChatLLM, Embedder, embedding_configured, llm_configured, load_env,  # noqa: E402
                         print_llm_usage)
 from common.llm_json import parse_json_object  # noqa: E402
-from common.sections import NO_CHANGE, project_to_paragraphs, section_pairs  # noqa: E402
+from common.sections import LINKERS, NO_CHANGE, project_to_paragraphs, section_pairs  # noqa: E402
 
 LABELS = ["TIME_CONFLICT", "PERSON_CONFLICT", "EVENT_CONFLICT", "QUANTITY_CONFLICT", "LOCATION_CONFLICT",
           "INFO_LOSS", "PARAPHRASE"]
@@ -103,6 +103,9 @@ def main():
     ap.add_argument("--title-threshold", type=float, default=0.8, help="WikiSTAR linker")
     ap.add_argument("--content-threshold", type=float, default=0.99, help="WikiSTAR linker")
     ap.add_argument("--lookback", type=int, default=1000, help="WikiSTAR linker")
+    ap.add_argument("--linker", choices=LINKERS, default="strict",
+                    help="section mapping, the same for every method: strict (default; exact title first, "
+                         "number guard, best candidate) or wikistar (WikiSTAR FlexibleRevisionLinker as is)")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--eval-only", type=Path, metavar="METRICS_JSON")
     args = ap.parse_args()
@@ -121,7 +124,7 @@ def main():
     annotations, doc_keys, titles = load_annotations(args.data, args.versions, args.limit_docs)
     embed_fn = Embedder().embed if embedding_configured() else None
     units, sections = section_pairs(args.data, doc_keys, args.versions, embed_fn, args.title_threshold,
-                                    args.content_threshold, args.lookback)
+                                    args.content_threshold, args.lookback, args.linker)
     jobs = []
     for u in units:
         u["hunks"] = hunks(u["old"], u["new"]) if u["old"] is not None else []
@@ -190,7 +193,7 @@ def main():
                      "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME"), "versions": args.versions,
                      "docs": len(doc_keys), "changed_sections": len(units), "match_types": match_types,
                      "llm_sections": len(jobs), "single_label": args.single_label, "parse_failures": n_parse_fail,
-                     "request_failures": n_request_fail}
+                     "request_failures": n_request_fail, "linker": args.linker}
     report["llm_usage"] = llm.usage.to_dict()
     (run_dir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print_report(report)

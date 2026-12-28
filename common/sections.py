@@ -11,6 +11,23 @@ projection of section labels onto the HKGC paragraph units used to score them.
              (port of WikiSTAR wiki_pipeline/linking/flexible_revision_linker.py)
   link_sections(data, doc, vk, embed_fn) runs both on the history [v0, vk].
 
+Two linkers (--linker, the same for every method):
+  strict   (default) StrictRevisionLinker: WikiSTAR's gates (title Levenshtein
+           >= 0.8 or content cosine >= 0.99), but
+             1. a previous section with exactly the same title is taken first;
+             2. a previous section whose title still exists in the current
+                revision belongs to that section and is not offered to others;
+             3. titles whose numbers differ ("Đợt 3" / "Đợt 4", "Ngày 18" /
+                "Ngày 28") do not match by title;
+             4. among the candidates that pass a gate the best one is taken
+                (both > content > title, then the higher similarity), not the
+                first one met walking back.
+  wikistar FlexibleRevisionLinker exactly as WikiSTAR: walking back through the
+           earlier rows, the first one that passes a gate. With the history
+           [v0, vk] every v0 section has the same time, so the first met is the
+           one nearest the end of the article: 29 of the 538 changed sections of
+           the HKGC data get a wrong previous section (e.g. "Đợt 3" -> "Đợt 4").
+
 See baseline/wikistar/run.py for what is ported line-for-line and what had to
 be adapted (Markdown headings, embedding source).
 """
@@ -256,6 +273,68 @@ class FlexibleRevisionLinker:
         return out
 
 
+_NUMBER = re.compile(r"\d+")
+
+
+class StrictRevisionLinker(FlexibleRevisionLinker):
+    """FlexibleRevisionLinker with exact titles first, titles kept by the current
+    revision reserved, a number guard on titles and the best candidate instead of
+    the first (see the module doc). ``titles_by_rev`` = {revision id: every section
+    title of that revision}, changed or not."""
+
+    def __init__(self, embed_fn, title_threshold=0.8, content_threshold=0.99, lookback_window=1000,
+                 titles_by_rev: dict | None = None):
+        super().__init__(embed_fn, title_threshold, content_threshold, lookback_window)
+        self.titles_by_rev = titles_by_rev or {}
+
+    def title_similarity(self, a, b) -> float:
+        if sorted(_NUMBER.findall(str(a))) != sorted(_NUMBER.findall(str(b))):
+            return 0.0
+        return self.levenshtein_similarity(a, b)
+
+    def find_previous_revision(self, current_item):
+        current_section = current_item["Section"]
+        current_rev_id = current_item["Revision ID"]
+        if len(self.processed_items) == 0:
+            return None, "first-time"
+        if current_section == "(Top)":
+            return self._find_top_section_match(current_item)
+
+        current_doc = self.get_content_embedding(current_rev_id, current_item[CHANGED_CONTENT], current_section)
+        lookback_start = max(0, len(self.processed_items) - self.lookback_window)
+        latest = {}                      # title -> its most recent version in an earlier revision
+        for prev_item in reversed(self.processed_items[lookback_start:]):
+            if prev_item["Revision ID"] != current_rev_id:
+                latest.setdefault(prev_item["Section"], prev_item)
+
+        def content_sim(item):
+            prev_doc = self.get_content_embedding(item["Revision ID"], item[CHANGED_CONTENT], item["Section"])
+            return current_doc.similarity(prev_doc)
+
+        if current_section in latest:    # 1. same title
+            item = latest[current_section]
+            return item, ("both" if content_sim(item) >= self.content_threshold else "title")
+
+        reserved = self.titles_by_rev.get(current_rev_id, set())
+        best, best_key, best_type = None, None, "none"
+        for title, item in latest.items():
+            if title in reserved:        # 2. still a section of the current revision
+                continue
+            t_sim = self.title_similarity(current_section, title)     # 3. number guard
+            c_sim = content_sim(item)
+            t_ok, c_ok = t_sim >= self.title_threshold, c_sim >= self.content_threshold
+            if not (t_ok or c_ok):
+                continue
+            key = (t_ok and c_ok, c_ok, c_sim if c_ok else t_sim, t_sim)  # 4. best, not first
+            if best_key is None or key > best_key:
+                best, best_key = item, key
+                best_type = "both" if t_ok and c_ok else ("content" if c_ok else "title")
+        return best, best_type
+
+
+LINKERS = ("strict", "wikistar")
+
+
 def read_revision(data_dir: Path, doc_key: str, rev_id: str) -> str:
     name = "v0_original.md" if rev_id == "v0" else f"{rev_id}.md"
     return (data_dir / "revisions" / doc_key / name).read_text(encoding="utf-8")
@@ -277,8 +356,8 @@ def section_of(paragraph: str, sections: dict) -> str | None:
 # Fetch + linking for one pair (v0, vk)
 # --------------------------------------------------------------------------- #
 def link_sections(data_dir: Path, doc_key: str, ver: str, embed_fn, title_threshold: float = 0.8,
-                  content_threshold: float = 0.99, lookback: int = 1000):
-    """WikiSTAR fetch + FlexibleRevisionLinker on the history [v0, vk].
+                  content_threshold: float = 0.99, lookback: int = 1000, linker: str = "strict"):
+    """WikiSTAR fetch + linking (``linker``: strict / wikistar) on the history [v0, vk].
     Returns (rows, v0_sections, vk_sections); rows of revision ``ver`` are the
     changed sections of vk, each with its linked previous section
     (Flexible_Previous_Content / _Section / _Match_Type)."""
@@ -289,9 +368,16 @@ def link_sections(data_dir: Path, doc_key: str, ver: str, embed_fn, title_thresh
         {"rev_id": ver, "timestamp": 1, "user": "synthetic", "text": vk_text},
     ]
     history = build_section_history(revisions)  # already chronological
-    linker = FlexibleRevisionLinker(embed_fn, title_threshold, content_threshold, lookback)
-    rows = linker.process_rows(history)
-    return rows, extract_sections_with_content(v0_text), extract_sections_with_content(vk_text)
+    v0_sections, vk_sections = extract_sections_with_content(v0_text), extract_sections_with_content(vk_text)
+    if linker == "wikistar":
+        lk = FlexibleRevisionLinker(embed_fn, title_threshold, content_threshold, lookback)
+    elif linker == "strict":
+        lk = StrictRevisionLinker(embed_fn, title_threshold, content_threshold, lookback,
+                                  titles_by_rev={"v0": set(v0_sections), ver: set(vk_sections)})
+    else:
+        raise ValueError(f"unknown linker {linker!r}; one of {LINKERS}")
+    rows = lk.process_rows(history)
+    return rows, v0_sections, vk_sections
 
 
 def has_previous(row: dict) -> bool:
@@ -303,7 +389,7 @@ def has_previous(row: dict) -> bool:
 
 
 def section_pairs(data_dir: Path, doc_keys: list[str], versions: list[str], embed_fn, title_threshold: float = 0.8,
-                  content_threshold: float = 0.99, lookback: int = 1000):
+                  content_threshold: float = 0.99, lookback: int = 1000, linker: str = "strict"):
     """The units every method classifies: the changed sections of each vk with
     the previous section the WikiSTAR linker found for them.
     Returns (units, sections) with
@@ -315,7 +401,7 @@ def section_pairs(data_dir: Path, doc_keys: list[str], versions: list[str], embe
     for d in doc_keys:
         for v in versions:
             rows, sections[(d, "v0")], sections[(d, v)] = link_sections(
-                data_dir, d, v, embed_fn, title_threshold, content_threshold, lookback)
+                data_dir, d, v, embed_fn, title_threshold, content_threshold, lookback, linker)
             for r in rows:
                 if r["Revision ID"] != v:          # v0 rows have nothing before them
                     continue
