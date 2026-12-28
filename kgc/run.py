@@ -9,23 +9,28 @@ every label comes from the diff of two small graphs.
                 changed sections of vk with their previous section
   2. diff     : sentence diff of the two sections (common/diff.py); no hunk ->
                 NO_CHANGE
-  3. graphs   : only the two sections the diff touches: G_old from the old
-                section, G_new from the new section; the infobox of each
-                revision is put in the extraction prompt as context (full
-                names, what the entities are), no fact is extracted from it
-                (--no-infobox to ablate); --edit-scope hunks keeps only the
-                changed sentences. No graph of the whole article.
-                MiniRAG token chunking (kgc/chunking.py: --chunk-tokens 1200,
-                --chunk-overlap 100) per part; one extraction call per chunk:
-                --extract facts (default, kgc/facts.py: the old KGC fact JSON)
-                or --extract records (ablation, MiniRAG records); entity nodes
-                linked to section nodes, merged by name only (time: identical
-                name). --max-tokens caps each answer.
+  3. graphs   : only the changed sentences of the two sections the diff
+                touches. --edit-scope joint (default, kgc/joint.py): one call
+                per changed section gets the ORIGINAL and the REVISED changed
+                sentences together (+ --context-sentences 1 unchanged sentence
+                around each change, no facts from it; at most --chunk-tokens
+                1200 tokens of text per call) and lists the facts of each side
+                with the same names for the same things -> G_old, G_new.
+                Ablations, two independent calls per edit: --edit-scope section
+                (whole old / new section, the earlier design) or hunks (changed
+                sentences only), MiniRAG token chunking (kgc/chunking.py:
+                --chunk-tokens 1200, --chunk-overlap 100), --extract facts
+                (kgc/facts.py: the old KGC fact JSON) or records (MiniRAG).
+                The infobox is put in the prompt as context (full names, what
+                the entities are), no fact is extracted from it (--no-infobox
+                to ablate). No graph of the whole article. Entity nodes linked
+                to section nodes, merged by name only (time: identical name).
+                --max-tokens caps each answer.
   4. graph diff (kgc/graphdiff.py): nodes merged on normalized names only
                 (fuzzy > --node-merge-threshold 0.95; time names identical;
                 names with numbers need the same numbers); statements between
-                two nodes merged above --edge-merge-threshold 0.9 (the only use
-                of embeddings), between --edge-ask-threshold 0.8 and 0.9 after a
+                two nodes merged above --edge-merge-threshold 0.95 (the only use
+                of embeddings), between --edge-ask-threshold 0.75 and 0.95 after a
                 yes/no SLM question. An old-only node replaced by a new-only one
                 on the same kept node and relation -> {TYPE}_CONFLICT unless code
                 finds the same typed value; old and new statements still apart
@@ -44,14 +49,15 @@ Usage
   python CDC/kgc/run.py --limit-docs 2      # quick check
   python CDC/kgc/run.py                     # all 65 articles, v1 v2 v3
   python CDC/kgc/run.py --no-infobox        # ablation: edit graphs without the infobox
-  python CDC/kgc/run.py --edit-scope hunks  # ablation: edit graphs from the changed sentences only
-  python CDC/kgc/run.py --extract records   # ablation: MiniRAG records instead of facts
+  python CDC/kgc/run.py --edit-scope section  # ablation: two calls per edit, whole sections (earlier design)
+  python CDC/kgc/run.py --edit-scope hunks    # ablation: two calls per edit, changed sentences only
+  python CDC/kgc/run.py --edit-scope section --extract records   # ablation: MiniRAG records
   python CDC/kgc/run.py --label llm         # ablation: the LLM classifies
   python CDC/kgc/run.py --config my_config.py   # hyperparameters from a copy of kgc/config.py
-  python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg/metrics.json
+  python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg_joint/metrics.json
 
 The LLM cache is CDC/result/kgc/<model>/llm_cache.jsonl (shared by every
-configuration); outputs go to CDC/result/kgc/<model>/kg[_noinfobox][_hunks][_records]/
+configuration); outputs go to CDC/result/kgc/<model>/kg[_noinfobox][_joint|_hunks][_records]/
 (--label kg) or <model>/llm_<context>/ (--label llm).
 """
 from __future__ import annotations
@@ -331,6 +337,11 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     from kgc.chunking import chunking_by_token_size
     from kgc.graphdiff import SectionDiff, parse_yes_no, section_labels
     from kgc.minirag import EntityGraph
+    joint = args.edit_scope == "joint"
+    if joint:
+        if args.extract != "facts":
+            sys.exit("--edit-scope joint extracts facts only (--extract facts)")
+        from kgc import joint as J
     if args.extract == "facts":
         from kgc.facts import build_prompt, parse_response
     else:
@@ -357,7 +368,23 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
 
     prompts: dict[str, object] = {}
     n_with_infobox = 0
-    for u in with_hunks:
+
+    def infobox_context(d, rev, sec):
+        """The infobox of the revision, as context inside the prompt (none when it is the edited section)."""
+        ib = None if args.no_infobox else infobox_title(sections[(d, rev)])
+        return sections[(d, rev)][ib]["content"].strip() if ib and ib != sec else ""
+
+    for u in with_hunks if joint else []:
+        # one call per group of changes: ORIGINAL and REVISED changed sentences together
+        d, v, _ = u["key"]
+        groups = J.group_changes(J.changes(u["old"], u["new"], args.context_sentences), args.chunk_tokens,
+                                 args.chunk_overlap)
+        context = infobox_context(d, "v0", u["old_section"])   # same in v0 and vk unless the infobox is edited
+        n_with_infobox += bool(context)
+        u["joint_prompts"] = [J.build_prompt(titles[d], u["section"], g, context or None) for g in groups]
+        for p in u["joint_prompts"]:
+            prompts.setdefault(p, None)
+    for u in [] if joint else with_hunks:
         d, v, _ = u["key"]
         for side, rev in (("old", "v0"), ("new", v)):
             sec = u["old_section"] if side == "old" else u["section"]
@@ -366,22 +393,32 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
             else:                                # ablation: only the changed sentences
                 text = "\n".join(h[side] for h in u["hunks"] if h[side])
             # the infobox of the revision is context *inside* the prompt: facts come from the section only
-            ib = None if args.no_infobox else infobox_title(sections[(d, rev)])
-            context = sections[(d, rev)][ib]["content"].strip() if ib and ib != sec else ""
+            context = infobox_context(d, rev, sec)
             n_with_infobox += bool(context and text.strip())
             u[f"{side}_parts"] = [(sec, chunk_prompts(d, sec, text, context or None))] if text.strip() else []
             for _, ps in u[f"{side}_parts"]:
                 for p in ps:
                     prompts.setdefault(p, None)
-    n_rows = sum(len(ps) for u in with_hunks for side in ("old", "new") for _, ps in u[f"{side}_parts"])
+    if joint:
+        n_rows = sum(len(u["joint_prompts"]) for u in with_hunks)
+        scope = (f"joint extraction of the changed sentences of both sides, {args.context_sentences} context "
+                 f"sentence(s) around each change, at most {args.chunk_tokens} tokens of text per call "
+                 f"({n_with_infobox} edits with the infobox as context)")
+    else:
+        n_rows = sum(len(ps) for u in with_hunks for side in ("old", "new") for _, ps in u[f"{side}_parts"])
+        scope = (f"edit graphs from the {'section' if args.edit_scope == 'section' else 'changed sentences'}"
+                 f"{' with the infobox as context' if not args.no_infobox else ''} ({n_with_infobox} section sides "
+                 f"with an infobox), {args.chunk_tokens}-token chunks (overlap {args.chunk_overlap})")
     print(f"[prep] {len(units)} changed sections (match types {match_types}), {len(with_hunks)} with hunks; "
-          f"edit graphs from the section{' with the infobox as context' if not args.no_infobox else ''} "
-          f"({n_with_infobox} section sides with an infobox; --edit-scope {args.edit_scope}), "
-          f"{args.chunk_tokens}-token chunks (overlap {args.chunk_overlap}); {n_rows} extraction calls from "
-          f"scratch, {len(prompts)} after dedupe; yes/no checks are known only after extraction")
+          f"--edit-scope {args.edit_scope}: {scope}; {n_rows} extraction calls from scratch, {len(prompts)} after "
+          f"dedupe; yes/no checks are known only after extraction")
     if args.dry_run:
         with (out_dir / "prompts.jsonl").open("w", encoding="utf-8") as f:
-            for u in with_hunks:
+            for u in with_hunks if joint else []:
+                for i, p in enumerate(u["joint_prompts"]):
+                    f.write(json.dumps({"step": "edit_joint", "key": u["key"], "part": u["section"], "chunk": i,
+                                        "prompt": p}, ensure_ascii=False) + "\n")
+            for u in [] if joint else with_hunks:
                 for side in ("old", "new"):
                     for title, ps in u[f"{side}_parts"]:
                         for i, p in enumerate(ps):
@@ -393,7 +430,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
 
     llm = ChatLLM(out_dir / "llm_cache.jsonl")       # one cache per model, shared by every configuration
     run_dir = out_dir / ("kg" + ("" if not args.no_infobox else "_noinfobox")
-                         + ("" if args.edit_scope == "section" else "_hunks")
+                         + {"section": "", "hunks": "_hunks", "joint": "_joint"}[args.edit_scope]
                          + ("" if args.extract == "facts" else "_records"))
     run_dir.mkdir(parents=True, exist_ok=True)
     keys = list(prompts)
@@ -403,11 +440,17 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     for k, res in zip(keys, raw):
         if isinstance(res, Exception):
             n_request_fail += 1
-            prompts[k] = ([], [])
+            prompts[k] = ([], [], [], []) if joint else ([], [])
         else:
-            ents, rels, salvaged = parse_response(res[0])
-            prompts[k] = (ents, rels)
-            n_empty += not (ents or rels)
+            if joint:
+                *parsed, salvaged = J.parse_response(res[0])
+                prompts[k] = tuple(parsed)
+                ents = parsed[0] + parsed[2]
+                n_empty += not any(parsed)
+            else:
+                ents, rels, salvaged = parse_response(res[0])
+                prompts[k] = (ents, rels)
+                n_empty += not (ents or rels)
             n_salvaged += salvaged and bool(ents)
             n_capped += bool(args.max_tokens and res[1] and (res[1].get("completion_tokens") or 0) >= args.max_tokens)
 
@@ -415,11 +458,16 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     diffs = {}
     for u in with_hunks:
         graphs = []
-        for side in ("old", "new"):
+        for i, side in enumerate(("old", "new")):
             g = EntityGraph()
-            for title, ps in u[f"{side}_parts"]:
-                for p in ps:
-                    g.add(*prompts[p], section=title)
+            if joint:
+                title = u["old_section"] if side == "old" else u["section"]
+                for p in u["joint_prompts"]:
+                    g.add(*prompts[p][2 * i:2 * i + 2], section=title)
+            else:
+                for title, ps in u[f"{side}_parts"]:
+                    for p in ps:
+                        g.add(*prompts[p], section=title)
             graphs.append(g)
         diffs[u["key"]] = SectionDiff(*graphs, u["old_section"], u["section"], u["hunks"], u["new"], kg_embed,
                                       args.node_merge_threshold, args.edge_merge_threshold, args.edge_ask_threshold)
@@ -483,7 +531,8 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         "answers_at_max_tokens": n_capped, "salvaged_answers": n_salvaged, "check_failures": n_check_fail,
         "graph": dict(graph_totals),
         "config": args.config_file,
-        "params": {k: getattr(args, k) for k in ("extract", "max_tokens", "no_infobox", "edit_scope", "chunk_tokens",
+        "params": {k: getattr(args, k) for k in ("extract", "max_tokens", "no_infobox", "edit_scope",
+                                                 "context_sentences", "chunk_tokens",
                                                  "chunk_overlap", "node_merge_threshold", "edge_merge_threshold",
                                                  "edge_ask_threshold",
                                                  "check_max_tokens", "no_embed", "title_threshold",
@@ -532,9 +581,12 @@ def main():
     ap.add_argument("--label", choices=["kg", "llm"], default="kg",
                     help="kg: MiniRAG-style extraction, labels from a graph diff, no LLM classification; "
                          "llm: fact pairs + LLM verification of every candidate (ablation)")
-    ap.add_argument("--edit-scope", choices=["section", "hunks"], default=cfg["EDIT_SCOPE"],
-                    help="--label kg: build the two edit graphs from the whole old / new section (default) or "
-                         "only from the changed sentences (ablation)")
+    ap.add_argument("--edit-scope", choices=["joint", "section", "hunks"], default=cfg["EDIT_SCOPE"],
+                    help="--label kg: joint = one call extracts the changed sentences of both sides together "
+                         "(default); section = two calls, whole old / new section; hunks = two calls, changed "
+                         "sentences only (ablations)")
+    ap.add_argument("--context-sentences", type=int, default=cfg["CONTEXT_SENTENCES"],
+                    help="--edit-scope joint: unchanged sentences shown before and after each change (no facts)")
     ap.add_argument("--extract", choices=["facts", "records"], default=cfg["EXTRACT"],
                     help="--label kg: facts = old KGC fact JSON (default); records = MiniRAG entity/relationship "
                          "records (ablation)")

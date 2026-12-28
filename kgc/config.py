@@ -16,11 +16,14 @@ every method, so that all of them classify the same section pairs.
 # ---- run ----
 WORKERS = 4                  # parallel LLM requests
 
-# ---- extraction (one call per chunk) ----
+# ---- extraction ----
 EXTRACT = "facts"            # "facts" (old KGC fact JSON) or "records" (MiniRAG records, ablation)
-EDIT_SCOPE = "section"       # "section": whole old / new section; "hunks": changed sentences only (ablation)
+EDIT_SCOPE = "joint"         # "joint": one call per edit, changed sentences of the old and new side together;
+                             # "section": two calls, whole old / new section; "hunks": two calls, changed
+                             # sentences only (ablations)
+CONTEXT_SENTENCES = 1        # joint: unchanged sentences shown around each change, as context (no facts)
 NO_INFOBOX = False           # True: no infobox as context in the extraction prompt (ablation)
-CHUNK_TOKENS = 1200          # MiniRAG chunk size (tiktoken gpt-4o tokens)
+CHUNK_TOKENS = 1200          # MiniRAG chunk size (tiktoken gpt-4o tokens); joint: text budget of one call
 CHUNK_OVERLAP = 100          # MiniRAG chunk overlap (tokens)
 MAX_TOKENS = 8192            # cap on each extraction answer (0 = server default)
 
