@@ -21,8 +21,8 @@ CDC/
 │   ├── run.py                # pipeline + CLI
 │   ├── chunking.py           # cắt chunk theo token như MiniRAG (1200, chồng lấn 100)
 │   ├── facts.py              # trích fact (định dạng KGC cũ) -> node + cạnh của đồ thị
-│   ├── minirag.py            # đồ thị thực thể–section (gộp kiểu MiniRAG); record MiniRAG cho --extract records
-│   ├── graphdiff.py          # so đồ thị -> nhãn (không có LLM phân loại)
+│   ├── minirag.py            # đồ thị thực thể–section (gộp theo tên); record MiniRAG cho --extract records
+│   ├── graphdiff.py          # so hai đồ thị của chỗ sửa: ghép cặp, kiểm tra nghĩa, gộp cạnh -> nhãn
 │   ├── values.py             # so giá trị ngày / khoảng thời gian / số đã chuẩn hóa
 │   └── ...                   # graph.py, compare.py, extract.py, verify.py: cho --label llm
 ├── baseline/
@@ -162,96 +162,94 @@ python CDC/baseline/diff_llm/run.py --eval-only CDC/result/diff_llm/<model>/metr
 
 Toàn bộ dữ liệu: 538 section có thay đổi, 535 request (3 section không còn hunk). Kết quả: `CDC/result/diff_llm/<model>/` (`predictions.jsonl` theo section, `paragraph_predictions.jsonl`, `metrics.json`, `llm_cache.jsonl`).
 
-## KGC: SLM chỉ trích xuất, KG quyết định nhãn
+## KGC: SLM chỉ trích xuất và trả lời có/không, đồ thị quyết định nhãn
 
 Mục tiêu là chạy được với **SLM**. WikiSTAR đưa nguyên section cũ và section mới vào một prompt, rồi bắt model vừa đọc vừa phân loại. Section càng dài thì việc này càng khó với model nhỏ. KGC chia việc ra:
-- SLM chỉ **trích fact** từ những đoạn ngắn; đồ thị được dựng và gộp theo kiểu MiniRAG;
-- **nhãn do phép so đồ thị quyết định**, không có lần gọi LLM nào để phân loại.
+- SLM **trích fact** từ những đoạn ngắn, và trả lời **câu hỏi có/không** về một cặp thực thể hoặc một cặp câu;
+- **nhãn do phép so hai đồ thị quyết định**, không có lần gọi LLM nào để chọn nhãn.
 
-`kgc/run.py` nhận cùng đầu vào với WikiSTAR (`v0` và `vk`), dùng cùng bước ghép section, dự đoán đa nhãn như WikiSTAR, và được chấm bằng cùng bộ chấm. Cache LLM nằm ở `CDC/result/kgc/<model>/llm_cache.jsonl`, dùng chung cho mọi cấu hình. Kết quả của từng cấu hình nằm ở `CDC/result/kgc/<model>/<label>_<context>/` (ví dụ `kg_full/`, `kg_none/`, `llm_full/`).
+`kgc/run.py` nhận cùng đầu vào với WikiSTAR (`v0` và `vk`), dùng cùng bước ghép section, dự đoán đa nhãn như WikiSTAR, và được chấm bằng cùng bộ chấm. Cache LLM nằm ở `CDC/result/kgc/<model>/llm_cache.jsonl`, dùng chung cho mọi cấu hình. Kết quả nằm ở `CDC/result/kgc/<model>/kg[_noinfobox][_hunks][_records]/`.
 
 **Pipeline** (`--label kg`, mặc định), cho mỗi cặp `(v0, vk)`:
 
 1. **Ghép section** (`common/sections.py`): giống WikiSTAR, cho ra các section có thay đổi của vk kèm section trước đó.
 2. **Diff câu** (`common/diff.py`): các *hunk* (câu cũ, câu mới). Không còn hunk → `NO_CHANGE`.
-3. **Cắt chunk như MiniRAG** (`kgc/chunking.py`, chép `chunking_by_token_size` của MiniRAG): tokenizer `tiktoken` của gpt-4o, mỗi chunk `--chunk-tokens` (1200) token, chunk sau chồng lên chunk trước `--chunk-overlap` (100) token để giữ ngữ cảnh. Hai giá trị mặc định là của MiniRAG.
-   - **KG của bài gốc** (`--context`): mỗi section của v0 được cắt **riêng**, nên không chunk nào vắt qua hai section. Text của section là **đúng text section của WikiSTAR** (infobox và bảng ở dạng bảng markdown), cùng text và cùng tên section mà phía chỗ sửa dùng. `full` lấy mọi section, `tables` chỉ lấy các dòng bảng, `none` không dựng KG. Cache dùng chung cho v1–v3.
-   - **Hai bên của chỗ sửa** (`--edit-scope`): mặc định `section` cắt **cả section cũ và cả section mới**, nên đồ thị của chỗ sửa thấy toàn bộ section: hàng xóm của thực thể, các quan hệ ở câu không đổi, nhiều lần nhắc hơn để bỏ phiếu loại. Section cũ chính là section của v0, nên các chunk của nó **trùng với chunk của KG và lấy từ cache**. Chunk nào của section mới không bị sửa cũng trùng với v0, nên hai bên nhận cùng một kết quả trích. Ablation `hunks` chỉ cắt các câu bị sửa.
-4. **Trích fact** (`kgc/facts.py`, `--extract facts`, mặc định): 1 request cho mỗi chunk, dùng prompt trích fact của KGC cũ (`kgc/prompts.py`, `EXTRACT_PROMPT`). SLM trả về JSON:
-   ```
-   {"facts": [{"subject", "relation", "object", "value", "type", "time", "evidence"}]}
-   ```
-   `type` là `TIME/PERSON/LOCATION/QUANTITY/EVENT/OTHER`, định nghĩa bằng chính taxonomy. `value` là **giá trị chuẩn hóa** của ngày, khoảng thời gian và số (ngày `YYYY-MM-DD` với phần chưa biết là `X`, khoảng thời gian theo ISO 8601, số dạng thuần; `kgc/values.py`).
+3. **Hai đồ thị nhỏ cho mỗi chỗ sửa**: chỉ dựng đồ thị cho **hai section có diff**, không dựng KG cho cả bài v0.
+   - `G_old` trích từ section cũ, `G_new` từ section mới. **Infobox của revision đó được đặt trong prompt làm ngữ cảnh** (`kgc/prompts.py`, `INFOBOX_CONTEXT`): nó giúp SLM gọi đúng tên đầy đủ và biết thực thể là gì (người, nơi, đơn vị, ngày...). Không trích fact nào từ infobox, nên infobox không tốn request riêng và không thêm node. Nếu section bị sửa chính là infobox thì không thêm ngữ cảnh. `--no-infobox` bỏ phần ngữ cảnh này (ablation). `--edit-scope hunks` chỉ lấy các câu bị sửa thay cho cả section (ablation).
+   - Section được **cắt chunk như MiniRAG** (`kgc/chunking.py`): tokenizer `tiktoken` của gpt-4o, `--chunk-tokens` (1200) token, chồng lấn `--chunk-overlap` (100) token. Mỗi chunk là 1 request, kèm infobox làm ngữ cảnh.
+   - **Trích fact** (`kgc/facts.py`, `--extract facts`, mặc định): 1 request cho mỗi chunk, dùng prompt trích fact của KGC cũ (`kgc/prompts.py`, `EXTRACT_PROMPT`):
+     ```
+     {"facts": [{"subject", "relation", "object", "value", "type", "time", "evidence"}]}
+     ```
+     `type` là `TIME/PERSON/LOCATION/QUANTITY/EVENT/OTHER`, định nghĩa bằng chính taxonomy. `value` là **giá trị chuẩn hóa** của ngày, khoảng thời gian và số (`kgc/values.py`). Code đổi mỗi fact thành phần tử của đồ thị: `subject` → node không có loại riêng (nhận loại khi là `object` của fact khác); `object` → node có `type` và `value`; `relation` → cạnh, giữ chiều và `evidence`; `time` (khi khác `object`) → node thời gian.
+   - `--max-tokens` (8192) giới hạn mỗi câu trả lời. JSON bị cắt dở vẫn giữ các fact đã viết xong, fact lặp lại chỉ tính một lần. Ablation `--extract records`: định dạng record của MiniRAG (`kgc/minirag.py`).
+   - Node thực thể **nối với node section** nhắc đến nó. Trong một đồ thị, node **chỉ gộp theo tên**: TIME chỉ gộp khi tên **giống hệt** (lệch một ký tự là hai node), loại khác gộp khi tên chuẩn hóa giống nhau. Không gộp theo embedding hay theo giá trị: trước đây ngưỡng 0,9 gộp cả "Sư đoàn 304" với "Sư đoàn 308".
+4. **So hai đồ thị** (`kgc/graphdiff.py`):
+   - **Gộp node giống hệt** giữa hai bên, không cần kiểm tra.
+   - **Ghép cặp** các node còn lại, một đổi một (tham lam), giữa hai node cùng loại (hoặc một bên chưa có loại / `other`):
+     `mix = --w-embed (0,3) × cosine embedding + --w-char (0,7) × độ giống ký tự + --w-neighbor (0,5) × độ giống hàng xóm (Jaccard)`, cần `≥ --pair-threshold` (0,6). Điểm này **chỉ dùng để ghép**, không quyết định nghĩa. Node có số (ngoài TIME) không bao giờ tự gộp: chúng chỉ được ghép rồi kiểm tra.
+   - **Kiểm tra nghĩa** của mỗi cặp mà diff chạm tới (chữ của nó bị đổi):
+     - **code** so ngày, khoảng thời gian, số (giá trị chuẩn hóa) và số nằm trong tên (`Sư đoàn 304` ≠ `Sư đoàn 308`);
+     - cặp còn lại: **1 câu hỏi có/không cho SLM**, "có cùng nghĩa không?", kèm các cạnh của hai node trong hai đồ thị (`--max-edges` 8).
+   - **Gộp cạnh**: nối hai đồ thị qua các cặp cùng nghĩa. Giữa hai node, các câu cùng chiều có quan hệ giống nhau (cosine > `--edge-merge-threshold` 0,95) được gộp. Nếu vẫn còn **một câu chỉ có ở bản cũ và một câu chỉ có ở bản mới**, đây là dấu hiệu mạnh của conflict: SLM được hỏi có/không hai câu có cùng nghĩa không ("A giết B" và "A không giết B" có cosine cao nhưng trái nghĩa).
 
-   Code đổi mỗi fact thành phần tử của đồ thị:
-   - `subject` → node thực thể **không có loại riêng**. Loại của nó lấy từ phiếu khi nó là `object` của fact khác, trong chỗ sửa hoặc trong KG của bài;
-   - `object` → node thực thể có loại `type` và giá trị `value`;
-   - `relation` → cạnh `subject — object`, giữ `evidence` để truy ngược;
-   - `time` (khi khác `object`) → node thời gian nối với `subject` bằng cùng quan hệ.
+   | Kết quả so | Nhãn |
+   |---|---|
+   | cặp khác nghĩa (code hoặc SLM nói "không") | `{TIME, PERSON, LOCATION, QUANTITY, EVENT}_CONFLICT` theo loại của cặp |
+   | hai câu giữa cùng hai node khác nghĩa | `EVENT_CONFLICT` |
+   | node cũ không ghép được và section mới không còn nhắc tới, hoặc mất dấu `[^N]` | `INFO_LOSS` |
+   | mọi cặp cùng nghĩa, không mất thông tin | `NO_CHANGE` → `PARAPHRASE` |
 
-   **Chặn sinh quá dài**: `--max-tokens` (mặc định 8192) giới hạn mỗi câu trả lời. Nếu JSON bị cắt, parser vẫn giữ mọi fact đã viết xong. Fact lặp lại (model bị lặp) chỉ tính một lần. Báo cáo in `answers_at_max_tokens` và `salvaged_answers`.
+   Câu trả lời không có "yes"/"no" được tính là "cùng nghĩa" và được đếm (`unanswered`).
+5. **Nhãn của section**: giữ mọi nhãn khác nhau (đa nhãn), rồi chiếu xuống đoạn như WikiSTAR.
 
-   Ablation `--extract records` dùng định dạng record của MiniRAG (`kgc/minirag.py`): `("entity"<|>tên<|>loại<|>mô tả<|>giá trị)` và `("relationship"<|>nguồn<|>đích<|>mô tả<|>từ khóa)`. Với qwen36_a3b không reasoning, định dạng này hay lặp vô hạn tới trần token.
-
-   **Dựng đồ thị**, gộp theo luật của MiniRAG:
-   - loại của thực thể lấy theo đa số phiếu trên mọi lần nhắc;
-   - các cạnh giữa cùng một cặp thực thể được gộp, giữ mọi quan hệ (hoặc mô tả và từ khóa với `records`) và evidence;
-   - **node thực thể nối với node section** nhắc đến nó (MiniRAG nối với chunk; ở đây chunk chỉ là phần SLM đọc). Thực thể được nhắc lại ở nhiều section là một node nối với nhiều node section; cạnh quan hệ cũng giữ các section của nó;
-   - tên gọi khác được gộp bằng embedding (`--alias-threshold`), chỉ so các cặp có chung từ hoặc là chữ viết tắt của nhau;
-   - giá trị có kiểu chỉ gộp khi giống hệt nhau. Chunk chồng lấn làm một thực thể được trích hai lần, và hai lần đó tự gộp vào cùng node.
-5. **So đồ thị** (`kgc/graphdiff.py`) giữa đồ thị section cũ `G_old` và đồ thị section mới `G_new`. KG của bài dùng để giải tên và bỏ phiếu loại.
-   - Thực thể của hai bên được **coi là một** khi: cùng node trong KG, hoặc giá trị tương thích (`1968-07-15` ~ `1968-XX-XX`), hoặc là tên gọi khác của nhau.
-   - Chỉ thực thể có chữ bị diff đánh dấu là đổi mới có thể sinh ra phát hiện. Các thực thể còn lại của section cho ngữ cảnh: hàng xóm để ghép thay thế, quan hệ để so, phiếu loại.
-
-   | Phép so đồ thị | Điều kiện | Nhãn |
-   |---|---|---|
-   | thay thế (*substitution*) | một thực thể cũ mất, một thực thể mới **cùng loại** thế chỗ (cùng hàng xóm trong đồ thị, hoặc cùng câu bị sửa). Nếu một bên chưa có loại (subject của fact), lấy loại của bên kia | `{TYPE}_CONFLICT` |
-   | xóa (*removal*) | thực thể cũ mất, không có gì thế chỗ, section mới không còn nhắc đến nó | `INFO_LOSS` |
-   | mất trích dẫn | một dấu `[^N]` của bản gốc không còn (taxonomy xếp vào INFO_LOSS) | `INFO_LOSS` |
-   | đổi quan hệ | hai đầu giữ nguyên nhưng quan hệ trong câu bị sửa đổi nghĩa (embedding của `relation` < `--relation-threshold`) | `EVENT_CONFLICT` |
-   | thêm mâu thuẫn KG | thực thể mới có quan hệ với một thực thể giữ nguyên, nhưng KG của bài nói quan hệ đó là với một thực thể khác cùng loại | `{TYPE}_CONFLICT` |
-
-   Không có phát hiện nào → `NO_CHANGE` (paraphrase).
-6. **Nhãn của section**: giữ mọi nhãn khác nhau (đa nhãn), rồi chiếu xuống đoạn như WikiSTAR.
-
-Tri thức về nhãn chỉ gồm ánh xạ của taxonomy (người → PERSON, địa điểm → LOCATION, ngày → TIME, số → QUANTITY, sự kiện/quan hệ → EVENT). Không có luật riêng cho ngôn ngữ, lĩnh vực hay dataset, và không có ví dụ lấy từ dataset trong prompt.
+Tri thức về nhãn chỉ gồm ánh xạ của taxonomy. Không có luật riêng cho ngôn ngữ, lĩnh vực hay dataset, và không có ví dụ lấy từ dataset trong prompt.
 
 **Ablation**
-- `--context none`: không có KG của bài, chỉ còn hai đồ thị của chỗ sửa. Đo phần đóng góp của KG.
-- `--edit-scope hunks`: đồ thị của chỗ sửa chỉ dựng từ các câu bị sửa. Đo phần đóng góp của ngữ cảnh section. Kết quả ghi vào `kg_<context>_hunks/`.
-- `--extract records`: record MiniRAG thay cho fact. Đo ảnh hưởng của cách biểu diễn. Kết quả ghi vào `kg_<context>_records/`.
-- `--label llm`: thiết kế trước đó. Trích cặp fact, rồi 1 request/section để LLM xác minh và gán loại, KG chỉ làm ngữ cảnh. Đo hiệu quả khi để LLM phân loại.
+- `--no-infobox`: prompt trích xuất không có infobox làm ngữ cảnh. Đo phần đóng góp của infobox.
+- `--edit-scope hunks`: đồ thị chỉ từ các câu bị sửa (vẫn có infobox làm ngữ cảnh). Đo phần đóng góp của ngữ cảnh section.
+- `--extract records`: record MiniRAG thay cho fact. Đo ảnh hưởng của cách biểu diễn.
+- `--label llm`: thiết kế trước đó. Trích cặp fact, rồi 1 request/section để LLM xác minh và gán loại, với KG của cả bài làm ngữ cảnh (`--context`). Đo hiệu quả khi để LLM phân loại.
 - Baseline `diff_llm`: diff câu rồi LLM phân loại, không có KG.
 
 ```bash
-python CDC/kgc/run.py --dry-run                  # đếm request, không gọi API
+python CDC/kgc/run.py --dry-run                  # đếm request trích xuất, không gọi API
 python CDC/kgc/run.py --limit-docs 2             # chạy thử
-python CDC/kgc/run.py                            # 65 bài, v1 v2 v3, --label kg --context full
-python CDC/kgc/run.py --context none             # ablation: không KG của bài
-python CDC/kgc/run.py --edit-scope hunks         # ablation: đồ thị chỗ sửa chỉ từ câu bị sửa
+python CDC/kgc/run.py                            # 65 bài, v1 v2 v3
+python CDC/kgc/run.py --no-infobox               # ablation: không infobox
+python CDC/kgc/run.py --edit-scope hunks         # ablation: đồ thị chỉ từ câu bị sửa
 python CDC/kgc/run.py --extract records          # ablation: record MiniRAG thay cho fact
 python CDC/kgc/run.py --label llm                # ablation: LLM phân loại
-python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg_full/metrics.json
+python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg/metrics.json
 ```
 
-Tuỳ chọn: `--edit-scope` (`section`/`hunks`), `--extract` (`facts`/`records`). Siêu tham số: `--max-tokens` (8192; 0 = mặc định của server), `--chunk-tokens` (1200) và `--chunk-overlap` (100) của MiniRAG, `--alias-threshold` (0.9, gộp tên gọi khác), `--relation-threshold` (0.8, quan hệ đổi nghĩa), `--title-threshold`/`--content-threshold`/`--lookback` (của linker, giống WikiSTAR). Chỉ dùng cho `--label llm`: `--top-k`, `--max-candidates`, `--sim-threshold`.
+Tuỳ chọn: `--no-infobox`, `--edit-scope` (`section`/`hunks`), `--extract` (`facts`/`records`). Siêu tham số:
+- trích xuất: `--max-tokens` (8192; 0 = mặc định của server), `--chunk-tokens` (1200) và `--chunk-overlap` (100) của MiniRAG;
+- ghép cặp: `--w-embed` (0,3), `--w-char` (0,7), `--w-neighbor` (0,5), `--pair-threshold` (0,6);
+- cạnh và câu hỏi: `--edge-merge-threshold` (0,95), `--check-max-tokens` (16, trần của mỗi câu trả lời có/không), `--max-edges` (8);
+- linker (giống WikiSTAR): `--title-threshold`, `--content-threshold`, `--lookback`.
 
-**Số request** trên toàn bộ dữ liệu (v1–v3), sau khi bỏ prompt trùng:
+Chỉ dùng cho `--label llm`: `--context`, `--alias-threshold`, `--top-k`, `--max-candidates`, `--sim-threshold`.
 
-| Cấu hình | KG của bài | Trích chỗ sửa | Phân loại bằng LLM | Tổng |
+**Số request trích xuất** trên toàn bộ dữ liệu (v1–v3), đo bằng dry-run (tokenizer o200k):
+
+| Thiết kế | From scratch (mỗi cặp tự làm hết) | Thực tế (prompt trùng gửi 1 lần) | Token input (from scratch) | Văn bản phải trích (from scratch) |
 |---|---|---|---|---|
-| `--context full` (mặc định, 847 chunk của v0) | 847 | 707 (chỉ section mới; section cũ lấy từ cache của KG) | 0 | 1.554 |
-| `--context none` | 0 | 1.222 | 0 | 1.222 |
-| `--context full --edit-scope hunks` | 847 | 1.106 | 0 | 1.953 |
-| `--context none --edit-scope hunks` | 0 | 1.127 | 0 | 1.127 |
-| WikiSTAR | – | – | 538 | 538 |
+| **KGC: 2 section, infobox trong prompt** | **1.506** | **1.250** | 3,21 triệu | **1,05 triệu** |
+| KGC `--no-infobox` | 1.506 | 1.222 | – | 1,05 triệu |
+| Trước đây: KG cả bài v0 (dựng lại cho mỗi cặp) | 4.047 | 1.554 | 5,05 triệu | 2,78 triệu |
+| WikiSTAR | 538 request phân loại | 538 | – | – |
 
-KGC tốn nhiều request hơn, nhưng **mỗi request ngắn và bị chặn trên** (chunk ≤ 1200 token, cộng khoảng 550 token hướng dẫn). Đây là điều quyết định với SLM. Số token của prompt đo từ dry-run bằng tokenizer o200k (gpt-4o); số thật phụ thuộc tokenizer của model:
+Thêm vào đó là các **câu hỏi có/không**, mỗi câu khoảng 150–400 token input, output tối đa `--check-max-tokens` (16) token. Số câu hỏi chỉ biết sau khi trích, và được in ở báo cáo (`checks: ... yes/no questions`).
+
+So với KG cả bài, KGC trích ít văn bản hơn khoảng 2,6 lần, nên token output (phần làm SLM chạy lâu) giảm tương ứng. Infobox làm mỗi prompt dài thêm khoảng 700 token input, nhưng không thêm output.
+
+**Mỗi request ngắn và bị chặn trên**: chunk ≤ 1200 token, cộng khoảng 550 token hướng dẫn và infobox. Đây là điều quyết định với SLM. Số token của prompt trích xuất (o200k; số thật phụ thuộc tokenizer của model):
 
 | | trung bình | p50 | p90 | max |
 |---|---|---|---|---|
 | WikiSTAR (cả section cũ + mới) | 2.833 | 2.275 | 5.072 | **15.254** |
-| KGC (mọi request, `--context full`) | 1.245 | 1.188 | 1.764 | 1.887 |
+| KGC (request trích xuất, có infobox) | 2.134 | 2.174 | 3.196 | 3.735 |
 
 Khi chạy thật, `metrics.json` → `llm_usage.prompt_tokens_per_request` ghi phân bố này theo token của API, và `completion_tokens_per_request` ghi phân bố token output.
 
@@ -263,13 +261,12 @@ python CDC/kgc/run.py --limit-docs 10 --extract records  # record MiniRAG
 So `output tokens per request` và `answers_at_max_tokens` của hai lần chạy (in ở cuối, hoặc dùng `--eval-only` với hai file `metrics.json`).
 
 **Đánh giá**: dùng bộ chấm chuẩn giống WikiSTAR. Phần chẩn đoán (`kgc/evaluate.py`) in ra:
-- mỗi phép so đồ thị cho ra bao nhiêu phát hiện, bao nhiêu nhãn trong đó là nhãn gold của section, và phân bố nhãn;
+- số node của hai bên, số node giống hệt, số cặp ghép bằng mix score; số cặp kiểm tra bằng code, số câu hỏi có/không (thực thể, quan hệ), số câu trả lời không có yes/no, số cặp node còn nhiều câu sau khi gộp cạnh;
+- mỗi luật (`pair_code`, `pair_slm`, `relation`, `removal`, `citation`) cho ra bao nhiêu phát hiện, bao nhiêu nhãn trong đó là nhãn gold của section, và phân bố nhãn;
 - với đoạn contradiction và INFO_LOSS: section có được gửi không, có phát hiện không, có đúng nhãn không;
 - số đoạn PARAPHRASE mà section không có phát hiện nào.
 
-Báo cáo in thêm thống kê KG: số node thực thể, cạnh quan hệ, node section, liên kết thực thể–section, số thực thể được nhắc ở nhiều section.
-
-Kết quả: `predictions.jsonl` (mỗi section: nhãn, hunk, thực thể của hai bên, các phát hiện kèm phép so và câu bị sửa), `paragraph_predictions.jsonl`, `metrics.json`.
+Kết quả: `predictions.jsonl` (mỗi section: nhãn, hunk, thống kê hai đồ thị, các phát hiện kèm luật), `paragraph_predictions.jsonl`, `metrics.json`.
 
 ## Điểm theo độ dài section (mọi phương pháp)
 
@@ -282,7 +279,7 @@ Kết quả: `predictions.jsonl` (mỗi section: nhãn, hunk, thực thể của
 python CDC/common/length_analysis.py \
     wikistar=CDC/result/wikistar/<model> \
     diff_llm=CDC/result/diff_llm/<model> \
-    kgc=CDC/result/kgc/<model>/kg_full \
+    kgc=CDC/result/kgc/<model>/kg \
     --out CDC/result/length_<model>.json
 ```
 

@@ -3,32 +3,34 @@ KGC: conflict detection between two revisions (v0, vk) with a knowledge graph.
 Same input and output as the WikiSTAR baseline (v0 and vk in, HKGC labels per
 paragraph out, multi-label like WikiSTAR), scored by the same evaluator.
 
---label kg (default): the (small) LM only extracts, as in MiniRAG; every label
-comes from the graph.
+--label kg (default): the (small) LM extracts and answers yes/no questions;
+every label comes from the diff of two small graphs.
   1. mapping  : WikiSTAR fetch + FlexibleRevisionLinker (common/sections.py) ->
                 changed sections of vk with their previous section
   2. diff     : sentence diff of the two sections (common/diff.py); no hunk ->
                 NO_CHANGE
-  3. chunk    : MiniRAG token chunking (kgc/chunking.py: tiktoken gpt-4o,
-                --chunk-tokens 1200, --chunk-overlap 100), each WikiSTAR section
-                cut on its own: every section of v0 (the article's KG, cached,
-                shared by v1-v3; --context), and the old and new section of each
-                edit (--edit-scope section; the old section's chunks are the KG's
-                own) or only their changed sentences (--edit-scope hunks)
-  4. extract  : one call per chunk. --extract facts (default, kgc/facts.py):
-                the old KGC fact JSON (subject, relation, object, value, type,
-                time, evidence), turned by code into entity nodes and edges;
-                --extract records (ablation, kgc/minirag.py): MiniRAG entity and
-                relationship records. Then the MiniRAG merge (majority-vote
-                entity types, merged edges), entity nodes linked to *section*
-                nodes, alias merging by embedding, typed values.
-                --max-tokens caps each answer (complete facts of a cut answer
-                are kept)
-  5. graph diff (kgc/graphdiff.py): substitution of an entity by another of the
-                same type -> {TYPE}_CONFLICT; entity or citation marker gone ->
-                INFO_LOSS; relationship changed meaning -> EVENT_CONFLICT; new
-                entity contradicting the KG -> {TYPE}_CONFLICT; none -> NO_CHANGE
-  6. predict  : section labels -> paragraphs with WikiSTAR's projection
+  3. graphs   : only the two sections the diff touches: G_old from the old
+                section, G_new from the new section; the infobox of each
+                revision is put in the extraction prompt as context (full
+                names, what the entities are), no fact is extracted from it
+                (--no-infobox to ablate); --edit-scope hunks keeps only the
+                changed sentences. No graph of the whole article.
+                MiniRAG token chunking (kgc/chunking.py: --chunk-tokens 1200,
+                --chunk-overlap 100) per part; one extraction call per chunk:
+                --extract facts (default, kgc/facts.py: the old KGC fact JSON)
+                or --extract records (ablation, MiniRAG records); entity nodes
+                linked to section nodes, merged by name only (time: identical
+                name). --max-tokens caps each answer.
+  4. graph diff (kgc/graphdiff.py): old/new nodes paired by a mix score
+                (--w-embed 0.3 x embedding + --w-char 0.7 x characters +
+                --w-neighbor x neighbours); each touched pair checked by code
+                (dates, numbers, numbers in names) or by one yes/no SLM question;
+                statements between joined nodes merged above
+                --edge-merge-threshold, the ones left apart asked yes/no.
+                Pair of different meaning -> {TYPE}_CONFLICT; statements of
+                different meaning -> EVENT_CONFLICT; old node gone and not
+                mentioned any more, or [^N] gone -> INFO_LOSS; none -> NO_CHANGE
+  5. predict  : section labels -> paragraphs with WikiSTAR's projection
 
 --label llm (ablation): fact pairs of each edit + KG context, and one LLM call
 per section verifies and types every candidate.
@@ -39,14 +41,15 @@ Usage
   python CDC/kgc/run.py --dry-run           # request estimate, no API
   python CDC/kgc/run.py --limit-docs 2      # quick check
   python CDC/kgc/run.py                     # all 65 articles, v1 v2 v3
-  python CDC/kgc/run.py --context none      # ablation: no article KG (edit graphs only)
+  python CDC/kgc/run.py --no-infobox        # ablation: edit graphs without the infobox
   python CDC/kgc/run.py --edit-scope hunks  # ablation: edit graphs from the changed sentences only
   python CDC/kgc/run.py --extract records   # ablation: MiniRAG records instead of facts
   python CDC/kgc/run.py --label llm         # ablation: the LLM classifies
-  python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg_full/metrics.json
+  python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg/metrics.json
 
 The LLM cache is CDC/result/kgc/<model>/llm_cache.jsonl (shared by every
-configuration); outputs go to CDC/result/kgc/<model>/<label>_<context>/.
+configuration); outputs go to CDC/result/kgc/<model>/kg[_noinfobox][_hunks][_records]/
+(--label kg) or <model>/llm_<context>/ (--label llm).
 """
 from __future__ import annotations
 
@@ -314,23 +317,16 @@ def run_llm(args, annotations, doc_keys, titles, out_dir):
     print(f"\nresults: {run_dir}")
 
 
-def kg_section_texts(v0_sections: dict, context: str) -> dict[str, str]:
-    """Text of every v0 section for the article's KG: the WikiSTAR section
-    content (the same text the edits are cut from, infobox and tables as
-    markdown tables), keyed by the WikiSTAR title. --context tables keeps only
-    the table rows of each section."""
-    out = {}
-    for title, info in v0_sections.items():
-        text = info["content"]
-        if context == "tables":
-            text = "\n".join(line for line in text.split("\n") if line.lstrip().startswith("|"))
-        if text.strip():
-            out[title] = text
-    return out
+def infobox_title(secs: dict) -> str | None:
+    """The WikiSTAR section of the infobox ("Infobox: ..."), if the revision has one."""
+    return next((t for t in secs if t.lower().startswith("infobox")), None)
+
 
 def run_graph(args, annotations, doc_keys, titles, out_dir):
-    """--label kg (default): MiniRAG-style extraction by the (small) LM, labels from a graph diff."""
-    from kgc.graphdiff import Resolver, diff, section_labels
+    """--label kg (default): the (small) LM extracts two small graphs per changed
+    section and answers yes/no questions; labels come from the graph diff."""
+    from kgc.chunking import chunking_by_token_size
+    from kgc.graphdiff import SectionDiff, parse_yes_no, section_labels
     from kgc.minirag import EntityGraph
     if args.extract == "facts":
         from kgc.facts import build_prompt, parse_response
@@ -351,56 +347,50 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     with_hunks = [u for u in units if u["hunks"]]
     match_types = dict(Counter(u["match_type"] for u in units))
 
-    # ---- 2. extraction requests (MiniRAG chunking, per section): the article's KG + both sides of each edit ----
-    from kgc.chunking import chunking_by_token_size
-
-    def chunk_prompts(d, section, text):
-        return [build_prompt(titles[d], section, c["content"])
+    # ---- 2. extraction requests: (infobox + section) on each side of each edit, MiniRAG chunking ----
+    def chunk_prompts(d, section, text, context=None):
+        return [build_prompt(titles[d], section, c["content"], context)
                 for c in chunking_by_token_size(text, args.chunk_overlap, args.chunk_tokens)]
 
-    kg_sections = {d: kg_section_texts(sections[(d, "v0")], args.context) if args.context != "none" else {}
-                   for d in doc_keys}
     prompts: dict[str, object] = {}
-    kg_chunks = {}                                   # doc -> [(section, prompt)]
-    for d, secs in kg_sections.items():
-        kg_chunks[d] = [(sec, p) for sec, text in secs.items() for p in chunk_prompts(d, sec, text)]
-        for _, p in kg_chunks[d]:
-            prompts.setdefault(p, None)
-    n_kg = len(prompts)
+    n_with_infobox = 0
     for u in with_hunks:
-        d = u["key"][0]
-        for side in ("old", "new"):
+        d, v, _ = u["key"]
+        for side, rev in (("old", "v0"), ("new", v)):
             sec = u["old_section"] if side == "old" else u["section"]
-            if args.edit_scope == "section":     # whole sections: the old side is the KG's own chunks (cached)
+            if args.edit_scope == "section":
                 text = u[side] or ""
             else:                                # ablation: only the changed sentences
                 text = "\n".join(h[side] for h in u["hunks"] if h[side])
-            u[f"{side}_prompts"] = chunk_prompts(d, sec, text) if text.strip() else []
-            for p in u[f"{side}_prompts"]:
-                prompts.setdefault(p, None)
-    n_sec = sum(len(v) for v in kg_sections.values())
+            # the infobox of the revision is context *inside* the prompt: facts come from the section only
+            ib = None if args.no_infobox else infobox_title(sections[(d, rev)])
+            context = sections[(d, rev)][ib]["content"].strip() if ib and ib != sec else ""
+            n_with_infobox += bool(context and text.strip())
+            u[f"{side}_parts"] = [(sec, chunk_prompts(d, sec, text, context or None))] if text.strip() else []
+            for _, ps in u[f"{side}_parts"]:
+                for p in ps:
+                    prompts.setdefault(p, None)
+    n_rows = sum(len(ps) for u in with_hunks for side in ("old", "new") for _, ps in u[f"{side}_parts"])
     print(f"[prep] {len(units)} changed sections (match types {match_types}), {len(with_hunks)} with hunks; "
-          f"context={args.context}: {n_sec} v0 sections -> {sum(len(v) for v in kg_chunks.values())} chunks "
-          f"({args.chunk_tokens} tokens, overlap {args.chunk_overlap}); {n_kg} KG extraction requests, "
-          f"{len(prompts) - n_kg} edit extraction requests (--edit-scope {args.edit_scope}); "
-          f"no LLM classification")
+          f"edit graphs from the section{' with the infobox as context' if not args.no_infobox else ''} "
+          f"({n_with_infobox} section sides with an infobox; --edit-scope {args.edit_scope}), "
+          f"{args.chunk_tokens}-token chunks (overlap {args.chunk_overlap}); {n_rows} extraction calls from "
+          f"scratch, {len(prompts)} after dedupe; yes/no checks are known only after extraction")
     if args.dry_run:
         with (out_dir / "prompts.jsonl").open("w", encoding="utf-8") as f:
-            for d, cs in kg_chunks.items():
-                for i, (sec, p) in enumerate(cs):
-                    f.write(json.dumps({"step": "kg", "doc_key": d, "section": sec, "chunk": i, "prompt": p},
-                                       ensure_ascii=False) + "\n")
             for u in with_hunks:
                 for side in ("old", "new"):
-                    for i, p in enumerate(u[f"{side}_prompts"]):
-                        f.write(json.dumps({"step": f"edit_{side}", "key": u["key"], "chunk": i, "prompt": p},
-                                           ensure_ascii=False) + "\n")
-        print(f"[dry-run] {len(prompts)} extraction requests ({n_kg} KG + {len(prompts) - n_kg} edit). "
+                    for title, ps in u[f"{side}_parts"]:
+                        for i, p in enumerate(ps):
+                            f.write(json.dumps({"step": f"edit_{side}", "key": u["key"], "part": title, "chunk": i,
+                                                "prompt": p}, ensure_ascii=False) + "\n")
+        print(f"[dry-run] {len(prompts)} extraction requests ({n_rows} from scratch). "
               f"Prompts: {out_dir / 'prompts.jsonl'}")
         return
 
     llm = ChatLLM(out_dir / "llm_cache.jsonl")       # one cache per model, shared by every configuration
-    run_dir = out_dir / (f"kg_{args.context}" + ("" if args.edit_scope == "section" else "_hunks")
+    run_dir = out_dir / ("kg" + ("" if not args.no_infobox else "_noinfobox")
+                         + ("" if args.edit_scope == "section" else "_hunks")
                          + ("" if args.extract == "facts" else "_records"))
     run_dir.mkdir(parents=True, exist_ok=True)
     keys = list(prompts)
@@ -418,40 +408,58 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
             n_salvaged += salvaged and bool(ents)
             n_capped += bool(args.max_tokens and res[1] and (res[1].get("completion_tokens") or 0) >= args.max_tokens)
 
-    # ---- 3. the article's KG (MiniRAG merge + aliases), one per document ----
-    kgs, resolvers = {}, {}
-    for d in doc_keys:
-        if args.context == "none":
-            kgs[d] = None
-        else:
+    # ---- 3. two small graphs per edit, pairing and code checks ----
+    diffs = {}
+    for u in with_hunks:
+        graphs = []
+        for side in ("old", "new"):
             g = EntityGraph()
-            for sec, p in kg_chunks[d]:
-                g.add(*prompts[p], section=sec)
-            g.canonicalize(kg_embed, args.alias_threshold)
-            kgs[d] = g
-        resolvers[d] = Resolver(kgs[d], kg_embed, args.alias_threshold)
+            for title, ps in u[f"{side}_parts"]:
+                for p in ps:
+                    g.add(*prompts[p], section=title)
+            graphs.append(g)
+        diffs[u["key"]] = SectionDiff(*graphs, u["old_section"], u["section"], u["hunks"], u["new"], kg_embed,
+                                      args.w_embed, args.w_char, args.w_neighbor, args.pair_threshold,
+                                      args.edge_merge_threshold, args.max_edges)
 
-    # ---- 4. graph diff of each edit -> labels ----
+    # ---- 4. yes/no questions to the SLM: entity pairs, then statements between joined nodes ----
+    check_params = {"max_tokens": args.check_max_tokens} if args.check_max_tokens else {}
+    n_check_fail = 0
+
+    def ask(jobs, label):
+        nonlocal n_check_fail
+        flat = [(k, i, p) for k, ps in jobs.items() for i, p in enumerate(ps)]
+        res = run_pool(lambda job: llm.complete(job[2], **check_params), flat, args.workers, label) if flat else []
+        answers = {k: [None] * len(ps) for k, ps in jobs.items()}
+        for (k, i, _), r in zip(flat, res):
+            if isinstance(r, Exception):
+                n_check_fail += 1
+            else:
+                answers[k][i] = parse_yes_no(r[0])
+        return answers
+
+    titles_of = {u["key"]: titles[u["key"][0]] for u in with_hunks}
+    answers = ask({k: sd.entity_prompts(titles_of[k]) for k, sd in diffs.items()}, "same-entity")
+    for k, sd in diffs.items():
+        sd.set_entity_answers(answers[k])
+    answers = ask({k: sd.edge_prompts(titles_of[k]) for k, sd in diffs.items()}, "same-relation")
+    for k, sd in diffs.items():
+        sd.set_edge_answers(answers[k])
+
+    # ---- 5. labels ----
     pred_by_section, records = {}, []
     with (run_dir / "predictions.jsonl").open("w", encoding="utf-8") as f:
         for u in units:
             d, v, sec = u["key"]
-            findings = []
-            if u["hunks"]:
-                g_old, g_new = EntityGraph(), EntityGraph()
-                for p in u["old_prompts"]:
-                    g_old.add(*prompts[p], section=sec)
-                for p in u["new_prompts"]:
-                    g_new.add(*prompts[p], section=sec)
-                findings = diff(g_old, g_new, kgs[d], resolvers[d], u["hunks"], u["new"], args.relation_threshold)
-                u["n_entities"] = (len(g_old.names), len(g_new.names))
+            sd = diffs.get(u["key"])
+            findings = sd.findings() if sd else []
             ranked = section_labels(findings)
             pred_by_section[u["key"]] = set(ranked) or {NO_CHANGE}
             rec = {"key": u["key"], "pred": ranked or [NO_CHANGE], "match_type": u["match_type"],
-                   "hunks": u["hunks"], "entities": u.get("n_entities"), "findings": findings}
+                   "hunks": u["hunks"], "graph": sd.stats() if sd else None, "findings": findings}
             records.append(rec)
             f.write(json.dumps({"doc_key": d, "version": v, "section": sec, **{k: rec[k] for k in
-                                ("match_type", "pred", "hunks", "entities", "findings")}},
+                                ("match_type", "pred", "hunks", "graph", "findings")}},
                                ensure_ascii=False) + "\n")
     para_preds = project_to_paragraphs(annotations, pred_by_section, sections)
     with (run_dir / "paragraph_predictions.jsonl").open("w", encoding="utf-8") as f:
@@ -464,21 +472,22 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     para_section = {(a["doc_key"], a["rev_new_id"], int(a["paragraph_idx"])): paragraph_section(a, sections)
                     for a in annotations}
     report["diagnostics"] = graph_diagnostics(gold, records, para_section, para_preds)
+    graph_totals = Counter()
+    for sd in diffs.values():
+        graph_totals.update(sd.stats())
     report["run"] = {
         "llm_model": os.environ.get("LLM_MODEL_NAME"),
         "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME") if embedder else None,
-        "versions": args.versions, "docs": len(doc_keys), "label": "kg", "extract": args.extract, "context": args.context,
-        "changed_sections": len(units), "match_types": match_types, "kg_requests": n_kg,
-        "edit_requests": len(prompts) - n_kg, "empty_extractions": n_empty, "request_failures": n_request_fail,
-        "answers_at_max_tokens": n_capped, "salvaged_answers": n_salvaged,
-        "kg": ({k: sum(g.stats()[k] for g in kgs.values() if g) for k in
-                ("entity_nodes", "relationship_edges", "section_nodes", "entity_section_links",
-                 "entities_in_several_sections")}
-               if any(kgs.values()) else None),
-        "params": {k: getattr(args, k) for k in ("extract", "max_tokens", "context", "edit_scope", "chunk_tokens",
-                                                 "chunk_overlap", "alias_threshold",
-                                                 "relation_threshold", "no_embed",
-                                                 "title_threshold", "content_threshold", "lookback")},
+        "versions": args.versions, "docs": len(doc_keys), "label": "kg", "extract": args.extract,
+        "infobox": not args.no_infobox, "changed_sections": len(units), "match_types": match_types,
+        "edit_requests": len(prompts), "empty_extractions": n_empty, "request_failures": n_request_fail,
+        "answers_at_max_tokens": n_capped, "salvaged_answers": n_salvaged, "check_failures": n_check_fail,
+        "graph": dict(graph_totals),
+        "params": {k: getattr(args, k) for k in ("extract", "max_tokens", "no_infobox", "edit_scope", "chunk_tokens",
+                                                 "chunk_overlap", "w_embed", "w_char", "w_neighbor",
+                                                 "pair_threshold", "edge_merge_threshold", "check_max_tokens",
+                                                 "max_edges", "no_embed", "title_threshold",
+                                                 "content_threshold", "lookback")},
     }
     report["llm_usage"] = llm.usage.to_dict()
     (run_dir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -495,7 +504,7 @@ def main():
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--limit-docs", type=int, default=None)
     ap.add_argument("--context", choices=["full", "tables", "none"], default="full",
-                    help="the article's KG from every unit of v0, from its tables / infobox only, or none")
+                    help="--label llm: the article's KG from every unit of v0, from its tables / infobox only, or none")
     ap.add_argument("--label", choices=["kg", "llm"], default="kg",
                     help="kg: MiniRAG-style extraction, labels from a graph diff, no LLM classification; "
                          "llm: fact pairs + LLM verification of every candidate (ablation)")
@@ -509,15 +518,26 @@ def main():
                     help="--label kg: cap on each extraction answer (0 = server default)")
     ap.add_argument("--chunk-tokens", type=int, default=1200, help="MiniRAG chunk size (tiktoken gpt-4o tokens)")
     ap.add_argument("--chunk-overlap", type=int, default=100, help="MiniRAG chunk overlap (tokens)")
-    ap.add_argument("--relation-threshold", type=float, default=0.8,
-                    help="--label kg: embedding similarity under which a relationship has changed meaning")
+    ap.add_argument("--no-infobox", action="store_true",
+                    help="--label kg: edit graphs from the section only, without the infobox as context (ablation)")
+    ap.add_argument("--w-embed", type=float, default=0.3, help="--label kg pairing: weight of the embedding cosine")
+    ap.add_argument("--w-char", type=float, default=0.7, help="--label kg pairing: weight of character similarity")
+    ap.add_argument("--w-neighbor", type=float, default=0.5,
+                    help="--label kg pairing: weight of neighbour similarity (Jaccard), added to the mix")
+    ap.add_argument("--pair-threshold", type=float, default=0.6, help="--label kg: minimum pairing score")
+    ap.add_argument("--edge-merge-threshold", type=float, default=0.95,
+                    help="--label kg: statements on one edge are merged above this relation cosine")
+    ap.add_argument("--check-max-tokens", type=int, default=16,
+                    help="--label kg: cap on each yes/no answer (0 = server default)")
+    ap.add_argument("--max-edges", type=int, default=8, help="--label kg: edges shown per node in a yes/no question")
     ap.add_argument("--max-candidates", type=int, default=12, help="claims sent to the verifier per paragraph")
     ap.add_argument("--top-k", type=int, default=3, help="related KG facts shown per claim")
     ap.add_argument("--sim-threshold", type=float, default=0.5,
                     help="subject+relation similarity for facts not linked in the KG")
-    ap.add_argument("--alias-threshold", type=float, default=0.9, help="embedding cosine to merge entity aliases")
+    ap.add_argument("--alias-threshold", type=float, default=0.9,
+                    help="--label llm: embedding cosine to merge entity aliases")
     ap.add_argument("--no-embed", action="store_true",
-                    help="KG without embeddings (lexical similarity, no alias merging); linking still uses them")
+                    help="graphs without embeddings (character similarity only); linking still uses them")
     ap.add_argument("--title-threshold", type=float, default=0.8, help="WikiSTAR linker")
     ap.add_argument("--content-threshold", type=float, default=0.99, help="WikiSTAR linker")
     ap.add_argument("--lookback", type=int, default=1000, help="WikiSTAR linker")

@@ -103,3 +103,34 @@ def type_definitions() -> str:
     from common.labels import CONFLICT_TYPES, label_definitions
     defs = label_definitions()
     return "\n".join(f"  {t} = {defs[t + '_CONFLICT']}" for t in CONFLICT_TYPES)
+
+
+# ---- --label kg: yes/no meaning checks of the graph diff (kgc/graphdiff.py) ----
+# The small LM only answers yes or no; the label comes from the graph.
+
+SAME_ENTITY_PROMPT = """Two revisions of the section "{section}" of the Wikipedia article "{title}" were turned into knowledge graphs. The ORIGINAL mentions "{old}" and the REVISED mentions "{new}" in the same place of the graph.
+
+What the original graph states about "{old}":
+{old_edges}
+
+What the revised graph states about "{new}":
+{new_edges}
+
+Do "{old}" and "{new}" mean the same {type} (the same thing, only worded differently)? Answer only yes or no."""
+
+SAME_RELATION_PROMPT = """Two revisions of the section "{section}" of the Wikipedia article "{title}" relate the same two entities.
+
+ORIGINAL: {old}
+REVISED: {new}
+
+Do the two statements mean the same (the revised one does not contradict the original)? Answer only yes or no."""
+
+
+# ---- --label kg: the infobox of the revision as context of the extraction ----
+# Inserted before the unit; facts are extracted from the unit only.
+INFOBOX_CONTEXT = """Context: the infobox of the article in this revision. Use it only to name the entities of the unit fully and to know what they are (person, place, unit, date...). Do not extract facts from the infobox itself.
+\"\"\"
+{context}
+\"\"\"
+
+"""

@@ -20,15 +20,20 @@ import json
 import re
 
 from common.llm_json import parse_json_object
-from .prompts import EXTRACT_PROMPT, FACT_TYPES, VALUE_RULES, type_definitions
+from .prompts import EXTRACT_PROMPT, FACT_TYPES, INFOBOX_CONTEXT, VALUE_RULES, type_definitions
 from .values import parse_value
 
 UNIT_KIND = "part of a section (text, and tables in markdown)"
 
 
-def build_prompt(title: str, section: str, text: str) -> str:
-    return EXTRACT_PROMPT.format(title=title, section=section, kind=UNIT_KIND, text=text,
-                                 types=type_definitions(), value_rules=VALUE_RULES)
+def build_prompt(title: str, section: str, text: str, context: str | None = None) -> str:
+    """The old KGC prompt; with ``context`` (the infobox of the revision) placed
+    before the unit, as context only: facts come from the unit."""
+    prompt = EXTRACT_PROMPT.format(title=title, section=section, kind=UNIT_KIND, text=text,
+                                   types=type_definitions(), value_rules=VALUE_RULES)
+    if context:
+        prompt = prompt.replace('Unit:\n"""', INFOBOX_CONTEXT.format(context=context) + 'Unit:\n"""', 1)
+    return prompt
 
 
 def _null(v) -> str | None:

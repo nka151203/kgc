@@ -11,7 +11,7 @@ from the data, not from chosen cut points.
 
 Usage
   python CDC/common/length_analysis.py \
-      wikistar=CDC/result/wikistar/<model> kgc=CDC/result/kgc/<model>/kg_full \
+      wikistar=CDC/result/wikistar/<model> kgc=CDC/result/kgc/<model>/kg \
       [--bins 4] [--out CDC/result/length_<model>.json]
 Each run directory must hold paragraph_predictions.jsonl (and metrics.json for
 the request-length line).

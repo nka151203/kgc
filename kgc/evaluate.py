@@ -149,11 +149,11 @@ def print_report(report: dict) -> None:
 
     run = report.get("run", {})
     print("\n=== KGC (v0 vs vk: WikiSTAR section mapping -> sentence diff -> KG -> labels) ===")
-    for k in ("llm_model", "embedding_model", "versions", "docs", "label", "extract", "context",
+    for k in ("llm_model", "embedding_model", "versions", "docs", "label", "extract", "infobox", "context",
               "changed_sections", "match_types",
               "context_requests", "pair_requests", "verify_requests", "context_facts", "kg_requests",
               "edit_requests", "empty_extractions", "answers_at_max_tokens", "salvaged_answers",
-              "extraction_parse_failures", "verify_parse_failures", "request_failures"):
+              "extraction_parse_failures", "verify_parse_failures", "request_failures", "check_failures"):
         if k in run:
             print(f"  {k}: {run[k]}")
     if run.get("kg") and run.get("label") != "kg":          # --label llm: fact KG (kgc/graph.py)
@@ -162,15 +162,18 @@ def print_report(report: dict) -> None:
               f"{g['mentioned_in_edges']} mentioned_in edges; facts {g['raw_facts']} -> {g['merged_facts']} "
               f"after merging ({g['facts_in_several_chunks']} stated in several chunks); "
               f"{g['entities_in_several_sections']} entities mentioned in several sections")
-    if run.get("label") == "kg" and run.get("kg"):          # --label kg: entity graph (kgc/minirag.py)
-        g = run["kg"]
-        print(f"  KG: {g['entity_nodes']} entity nodes, {g['relationship_edges']} relationship edges, "
-              f"{g['section_nodes']} section nodes, {g['entity_section_links']} entity-section links, "
-              f"{g['entities_in_several_sections']} entities in several sections")
+    if run.get("label") == "kg" and run.get("graph"):       # --label kg: two small graphs per edit
+        g = run["graph"]
+        print(f"  graphs: {g.get('old_nodes', 0)} old / {g.get('new_nodes', 0)} new nodes; "
+              f"{g.get('identical', 0)} identical, {g.get('pairs', 0)} paired by the mix score")
+        print(f"  checks: {g.get('code_checks', 0)} by code, {g.get('slm_entity_checks', 0)} same-entity and "
+              f"{g.get('slm_edge_checks', 0)} same-relation yes/no questions to the SLM "
+              f"({g.get('unanswered', 0)} without a yes/no); {g.get('multi_edge_pairs', 0)} node pairs keep "
+              f"several statements after edge merging")
     print_standard_report(report)
     d = report["diagnostics"]
     if "rules" in d:                      # --label kg: graph diff
-        print("\n--- KGC graph diff (no LLM classification) ---")
+        print("\n--- KGC graph diff (the SLM only extracts and answers yes/no) ---")
         print(f"  changed sections: {d['changed_sections']}, with hunks: {d['with_hunks']}, "
               f"with findings: {d['with_findings']}")
         for rule, x in d["rules"].items():

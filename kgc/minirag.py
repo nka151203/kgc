@@ -19,16 +19,18 @@ minirag/prompt.py and minirag/operate.py): the small LM only *extracts*.
               merged per endpoint pair, keeping all descriptions and keywords;
               entity nodes and edges are linked to the *section* nodes that
               mention them (MiniRAG links them to chunks; here the chunk is only
-              the unit read by the model). Beyond MiniRAG: aliases are merged by embedding similarity, and
-              entities with the same typed value are one node.
+              the unit read by the model). Merging inside one graph is by name
+              only: a time entity is one node only with the *identical* name
+              (no character may differ), any other entity with the same
+              normalized name. Nothing is merged by embedding or by value here:
+              old/new pairing and its meaning check are in kgc/graphdiff.py.
 """
 from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
 
-from .graph import _dot, _initials, _unit, norm
-from .values import parse_value
+from .graph import norm
 
 TUPLE, RECORD, COMPLETE = "<|>", "##", "<|COMPLETE|>"
 ENTITY_TYPES = ("person", "location", "event", "time", "quantity", "other")
@@ -86,10 +88,14 @@ def type_definitions() -> str:
     return "\n".join(f"  {t.lower()} = {defs[t + '_CONFLICT']}" for t in CONFLICT_TYPES)
 
 
-def build_prompt(title: str, section: str, text: str) -> str:
-    return EXTRACT_PROMPT.format(title=title, section=section, text=text, types=type_definitions(),
-                                 entity_types=", ".join(ENTITY_TYPES), value_rule=VALUE_RULE,
-                                 t=TUPLE, r=RECORD, c=COMPLETE)
+def build_prompt(title: str, section: str, text: str, context: str | None = None) -> str:
+    prompt = EXTRACT_PROMPT.format(title=title, section=section, text=text, types=type_definitions(),
+                                   entity_types=", ".join(ENTITY_TYPES), value_rule=VALUE_RULE,
+                                   t=TUPLE, r=RECORD, c=COMPLETE)
+    if context:
+        from .prompts import INFOBOX_CONTEXT
+        prompt = prompt.replace("-Real data-\n", "-Real data-\n" + INFOBOX_CONTEXT.format(context=context), 1)
+    return prompt
 
 
 # --------------------------------------------------------------------------- #
@@ -121,21 +127,16 @@ def parse_records(response: str) -> tuple[list[dict], list[dict]]:
 
 
 # --------------------------------------------------------------------------- #
-# graph (MiniRAG merge rules + alias / value merging)
+# graph (MiniRAG merge rules; name-only merging)
 # --------------------------------------------------------------------------- #
 def _new_edge() -> dict:
-    return {"description": set(), "keywords": set(), "evidence": set(), "sections": set()}
-
-
-def value_key(value) -> tuple | None:
-    v = parse_value(value)
-    return ("value",) + (v[0], v[1]) if v else None
+    """items: every statement on the edge as (source node, relation, evidence)."""
+    return {"description": set(), "keywords": set(), "evidence": set(), "sections": set(), "items": set()}
 
 
 class EntityGraph:
-    """Entity nodes (majority-vote type, typed value, descriptions) linked to the
-    section nodes that mention them, and relationship edges (descriptions,
-    keywords, sections)."""
+    """Entity nodes (majority-vote type, typed value) linked to the section
+    nodes that mention them, and relationship edges (statements, sections)."""
 
     def __init__(self):
         self.names: dict[str, str] = {}                     # node -> display name
@@ -144,12 +145,14 @@ class EntityGraph:
         self.desc: dict[str, set] = defaultdict(set)
         self.secs: dict[str, set] = defaultdict(set)        # entity node -> section nodes
         self.edges: dict[tuple, dict] = {}
-        self.alias: dict[str, str] = {}                     # key -> node
 
     @staticmethod
     def key(ent: dict) -> str:
-        vk = value_key(ent.get("value"))
-        return repr(vk) if vk else norm(ent["name"])
+        """Time entities: the exact name (whitespace aside); others: the normalized name."""
+        if ent.get("type") == "time":
+            exact = " ".join(ent["name"].split())
+            return f"time:{exact}" if exact else ""
+        return norm(ent["name"])
 
     def add(self, ents: list[dict], rels: list[dict], section: str) -> None:
         """Records of one chunk of ``section``."""
@@ -182,52 +185,12 @@ class EntityGraph:
             e = self.edges.setdefault(tuple(sorted((a, b))), _new_edge())
             if r["description"]:
                 e["description"].add(r["description"])
+                e["items"].add((a, r["description"], r.get("evidence") or ""))
             if r["keywords"]:
                 e["keywords"].add(r["keywords"])
             if r.get("evidence"):
                 e["evidence"].add(r["evidence"])
             e["sections"].add(section)
-
-    def canonicalize(self, embed_fn=None, threshold: float = 0.9) -> None:
-        """Merge aliases (embedding cosine >= threshold; only names sharing a
-        word or initials of each other are compared). Values are never merged
-        by name: only identical typed values are one node."""
-        keys = [k for k in self.names if not k.startswith("('value'")]
-        parent = {k: k for k in self.names}
-
-        def find(x):
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
-
-        if embed_fn is not None and len(keys) > 1:
-            vecs = {k: _unit(v) for k, v in zip(keys, embed_fn(keys))}
-            toks = {k: set(k.split()) for k in keys}
-            for i, a in enumerate(keys):
-                for b in keys[i + 1:]:
-                    if (toks[a] & toks[b] or _initials(a, b)) and _dot(vecs[a], vecs[b]) >= threshold:
-                        parent[find(b)] = find(a)
-        self.alias = {k: find(k) for k in self.names}
-        if all(k == v for k, v in self.alias.items()):
-            return
-        merged = EntityGraph()
-        for k, node in self.alias.items():
-            merged.names.setdefault(node, self.names[node])
-            merged.votes[node].update(self.votes[k])
-            if k in self.values:
-                merged.values.setdefault(node, self.values[k])
-            merged.desc[node] |= self.desc[k]
-            merged.secs[node] |= self.secs[k]
-        for (a, b), e in self.edges.items():
-            na, nb = self.alias[a], self.alias[b]
-            if na == nb:
-                continue
-            m = merged.edges.setdefault(tuple(sorted((na, nb))), _new_edge())
-            for f in m:
-                m[f] |= e[f]
-        merged.alias = self.alias
-        self.__dict__.update(merged.__dict__)
 
     def node_type(self, node: str | None) -> str | None:
         """Majority vote over every mention (MiniRAG); None if never typed."""
