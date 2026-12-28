@@ -118,6 +118,7 @@ class LLMUsage:
         self.reasoning_tokens = 0
         self.requests_without_usage = 0
         self.prompt_tokens_each: list[int] = []      # input length of every request (SLM context budget)
+        self.completion_tokens_each: list[int] = []  # output length of every request (generation time)
 
     def add(self, usage: dict | None, cached: bool) -> None:
         with self._lock:
@@ -132,6 +133,7 @@ class LLMUsage:
                 self.prompt_tokens += usage["prompt_tokens"]
                 self.prompt_tokens_each.append(usage["prompt_tokens"])
                 self.completion_tokens += usage["completion_tokens"]
+                self.completion_tokens_each.append(usage["completion_tokens"])
                 self.reasoning_tokens += usage.get("reasoning_tokens", 0)
 
     def add_failure(self) -> None:
@@ -150,6 +152,7 @@ class LLMUsage:
             "total_tokens": self.prompt_tokens + self.completion_tokens,
             "requests_without_usage": self.requests_without_usage,
             "prompt_tokens_per_request": _distribution(self.prompt_tokens_each),
+            "completion_tokens_per_request": _distribution(self.completion_tokens_each),
         }
 
 
@@ -173,6 +176,10 @@ def print_llm_usage(usage: dict | None) -> None:
     d = usage.get("prompt_tokens_per_request")
     if d:
         print(f"  input tokens per request: mean={d['mean']:,} p50={d['p50']:,} p90={d['p90']:,} "
+              f"p99={d['p99']:,} max={d['max']:,}")
+    d = usage.get("completion_tokens_per_request")
+    if d:
+        print(f"  output tokens per request: mean={d['mean']:,} p50={d['p50']:,} p90={d['p90']:,} "
               f"p99={d['p99']:,} max={d['max']:,}")
     if usage.get("requests_without_usage"):
         print(f"  [warn] {usage['requests_without_usage']} responses had no usage block: token totals are incomplete")

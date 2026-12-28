@@ -123,6 +123,10 @@ def parse_records(response: str) -> tuple[list[dict], list[dict]]:
 # --------------------------------------------------------------------------- #
 # graph (MiniRAG merge rules + alias / value merging)
 # --------------------------------------------------------------------------- #
+def _new_edge() -> dict:
+    return {"description": set(), "keywords": set(), "evidence": set(), "sections": set()}
+
+
 def value_key(value) -> tuple | None:
     v = parse_value(value)
     return ("value",) + (v[0], v[1]) if v else None
@@ -156,7 +160,10 @@ class EntityGraph:
                 continue
             local[norm(e["name"])] = k
             self.names.setdefault(k, e["name"])
-            self.votes[k][e["type"]] += 1
+            if e.get("type"):                                 # untyped (a fact's subject): no vote
+                self.votes[k][e["type"]] += 1
+            else:
+                self.votes[k]
             if e.get("value"):
                 self.values.setdefault(k, e["value"])
             if e.get("description"):
@@ -172,12 +179,13 @@ class EntityGraph:
                     self.names[k] = name
                     self.votes[k]["other"] += 0
                 self.secs[k].add(section)
-            e = self.edges.setdefault(tuple(sorted((a, b))), {"description": set(), "keywords": set(),
-                                                              "sections": set()})
+            e = self.edges.setdefault(tuple(sorted((a, b))), _new_edge())
             if r["description"]:
                 e["description"].add(r["description"])
             if r["keywords"]:
                 e["keywords"].add(r["keywords"])
+            if r.get("evidence"):
+                e["evidence"].add(r["evidence"])
             e["sections"].add(section)
 
     def canonicalize(self, embed_fn=None, threshold: float = 0.9) -> None:
@@ -215,11 +223,9 @@ class EntityGraph:
             na, nb = self.alias[a], self.alias[b]
             if na == nb:
                 continue
-            m = merged.edges.setdefault(tuple(sorted((na, nb))), {"description": set(), "keywords": set(),
-                                                                 "sections": set()})
-            m["description"] |= e["description"]
-            m["keywords"] |= e["keywords"]
-            m["sections"] |= e["sections"]
+            m = merged.edges.setdefault(tuple(sorted((na, nb))), _new_edge())
+            for f in m:
+                m[f] |= e[f]
         merged.alias = self.alias
         self.__dict__.update(merged.__dict__)
 

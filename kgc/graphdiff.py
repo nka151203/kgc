@@ -1,7 +1,8 @@
 """
 Labels from a graph diff (--label kg): no LLM decides anything here.
 
-For one changed section, the small LM has extracted (kgc/minirag.py) a graph of
+For one changed section, the small LM has extracted (kgc/facts.py, or MiniRAG
+records with --extract records: kgc/minirag.py) a graph of
 the original section (G_old) and one of the revised section (G_new), or of the
 changed sentences only (--edit-scope hunks); the article's graph (KG, every unit of v0) resolves and types them.
 
@@ -17,7 +18,7 @@ changed sentences only (--edit-scope hunks); the article's graph (KG, every unit
                (neighbours, relationships, type votes)
   5. findings, by graph operation:
        substitution  an old entity is gone and a new entity of the same type
-                     takes its place (same neighbours in the graph, or the same
+                     (or untyped on one side: a fact's subject) takes its place (same neighbours in the graph, or the same
                      changed sentence)              -> {TYPE}_CONFLICT
        removal       an old entity is gone and nothing takes its place, and the
                      new section no longer mentions it        -> INFO_LOSS
@@ -134,7 +135,9 @@ def _hunks_of(e: dict, hunks: list[dict], changed: list[tuple[set, set]], side: 
 
 
 def _edge_text(e: dict) -> str:
-    return "; ".join(sorted(e["description"])) + " | " + ", ".join(sorted(e["keywords"]))
+    """What the edge says: relation phrases (facts) or descriptions | keywords (MiniRAG records)."""
+    text = "; ".join(sorted(e["description"]))
+    return text + " | " + ", ".join(sorted(e["keywords"])) if e["keywords"] else text
 
 
 def diff(g_old: EntityGraph, g_new: EntityGraph, kg: EntityGraph | None, res: Resolver, hunks: list[dict],
@@ -157,21 +160,26 @@ def diff(g_old: EntityGraph, g_new: EntityGraph, kg: EntityGraph | None, res: Re
     def neigh_old(k):
         return {match[x] for x in g_old.neighbors(k) if x in match}
 
+    def pair_type(ta, tb):
+        t = ta or tb                       # a fact's subject has no type of its own
+        return t if t in TYPE_TO_LABEL and (ta in (None, t)) and (tb in (None, t)) else None
+
     pairs = []
     for a, ha in gone.items():
         for b, hb in came.items():
-            if eo[a]["type"] and eo[a]["type"] == en[b]["type"] and eo[a]["type"] in TYPE_TO_LABEL:
+            t = pair_type(eo[a]["type"], en[b]["type"])
+            if t:
                 shared = len(neigh_old(a) & g_new.neighbors(b))
                 if shared or ha & hb:
-                    pairs.append((shared, len(ha & hb), a, b))
+                    pairs.append((shared, len(ha & hb), a, b, t))
     used_o, used_n = set(), set()
-    for shared, same_h, a, b in sorted(pairs, reverse=True):
+    for shared, same_h, a, b, t in sorted(pairs, reverse=True):
         if a in used_o or b in used_n:
             continue
         used_o.add(a)
         used_n.add(b)
-        findings.append({"rule": "substitution", "label": f"{TYPE_TO_LABEL[eo[a]['type']]}_CONFLICT",
-                         "old": eo[a]["name"], "new": en[b]["name"], "type": eo[a]["type"],
+        findings.append({"rule": "substitution", "label": f"{TYPE_TO_LABEL[t]}_CONFLICT",
+                         "old": eo[a]["name"], "new": en[b]["name"], "type": t,
                          "shared_neighbours": shared, "hunks": sorted(gone[a] & came[b] or gone[a])})
 
     # removal: gone, not replaced, not mentioned any more in the new section

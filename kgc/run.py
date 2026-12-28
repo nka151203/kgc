@@ -15,10 +15,15 @@ comes from the graph.
                 shared by v1-v3; --context), and the old and new section of each
                 edit (--edit-scope section; the old section's chunks are the KG's
                 own) or only their changed sentences (--edit-scope hunks)
-  4. extract  : one MiniRAG-style call per chunk (kgc/minirag.py): entity and
-                relationship records; MiniRAG merge (majority-vote entity types,
-                merged edges), entity nodes linked to *section* nodes, alias
-                merging by embedding, typed values
+  4. extract  : one call per chunk. --extract facts (default, kgc/facts.py):
+                the old KGC fact JSON (subject, relation, object, value, type,
+                time, evidence), turned by code into entity nodes and edges;
+                --extract records (ablation, kgc/minirag.py): MiniRAG entity and
+                relationship records. Then the MiniRAG merge (majority-vote
+                entity types, merged edges), entity nodes linked to *section*
+                nodes, alias merging by embedding, typed values.
+                --max-tokens caps each answer (complete facts of a cut answer
+                are kept)
   5. graph diff (kgc/graphdiff.py): substitution of an entity by another of the
                 same type -> {TYPE}_CONFLICT; entity or citation marker gone ->
                 INFO_LOSS; relationship changed meaning -> EVENT_CONFLICT; new
@@ -36,6 +41,7 @@ Usage
   python CDC/kgc/run.py                     # all 65 articles, v1 v2 v3
   python CDC/kgc/run.py --context none      # ablation: no article KG (edit graphs only)
   python CDC/kgc/run.py --edit-scope hunks  # ablation: edit graphs from the changed sentences only
+  python CDC/kgc/run.py --extract records   # ablation: MiniRAG records instead of facts
   python CDC/kgc/run.py --label llm         # ablation: the LLM classifies
   python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg_full/metrics.json
 
@@ -325,7 +331,14 @@ def kg_section_texts(v0_sections: dict, context: str) -> dict[str, str]:
 def run_graph(args, annotations, doc_keys, titles, out_dir):
     """--label kg (default): MiniRAG-style extraction by the (small) LM, labels from a graph diff."""
     from kgc.graphdiff import Resolver, diff, section_labels
-    from kgc.minirag import EntityGraph, build_prompt, parse_records
+    from kgc.minirag import EntityGraph
+    if args.extract == "facts":
+        from kgc.facts import build_prompt, parse_response
+    else:
+        from kgc.minirag import build_prompt, parse_records
+
+        def parse_response(text):
+            return (*parse_records(text), False)
 
     embedder = CachedEmbedder(Embedder()) if embedding_configured() else None
     kg_embed = None if args.no_embed else embedder
@@ -387,18 +400,23 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         return
 
     llm = ChatLLM(out_dir / "llm_cache.jsonl")       # one cache per model, shared by every configuration
-    run_dir = out_dir / (f"kg_{args.context}" + ("" if args.edit_scope == "section" else "_hunks"))
+    run_dir = out_dir / (f"kg_{args.context}" + ("" if args.edit_scope == "section" else "_hunks")
+                         + ("" if args.extract == "facts" else "_records"))
     run_dir.mkdir(parents=True, exist_ok=True)
     keys = list(prompts)
-    raw = run_pool(lambda prompt: llm.complete(prompt), keys, args.workers, "extract")
-    n_request_fail = n_empty = 0
+    params = {"max_tokens": args.max_tokens} if args.max_tokens else {}
+    raw = run_pool(lambda prompt: llm.complete(prompt, **params), keys, args.workers, "extract")
+    n_request_fail = n_empty = n_salvaged = n_capped = 0
     for k, res in zip(keys, raw):
         if isinstance(res, Exception):
             n_request_fail += 1
             prompts[k] = ([], [])
         else:
-            prompts[k] = parse_records(res[0])
-            n_empty += not (prompts[k][0] or prompts[k][1])
+            ents, rels, salvaged = parse_response(res[0])
+            prompts[k] = (ents, rels)
+            n_empty += not (ents or rels)
+            n_salvaged += salvaged and bool(ents)
+            n_capped += bool(args.max_tokens and res[1] and (res[1].get("completion_tokens") or 0) >= args.max_tokens)
 
     # ---- 3. the article's KG (MiniRAG merge + aliases), one per document ----
     kgs, resolvers = {}, {}
@@ -449,14 +467,16 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     report["run"] = {
         "llm_model": os.environ.get("LLM_MODEL_NAME"),
         "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME") if embedder else None,
-        "versions": args.versions, "docs": len(doc_keys), "label": "kg", "context": args.context,
+        "versions": args.versions, "docs": len(doc_keys), "label": "kg", "extract": args.extract, "context": args.context,
         "changed_sections": len(units), "match_types": match_types, "kg_requests": n_kg,
         "edit_requests": len(prompts) - n_kg, "empty_extractions": n_empty, "request_failures": n_request_fail,
+        "answers_at_max_tokens": n_capped, "salvaged_answers": n_salvaged,
         "kg": ({k: sum(g.stats()[k] for g in kgs.values() if g) for k in
                 ("entity_nodes", "relationship_edges", "section_nodes", "entity_section_links",
                  "entities_in_several_sections")}
                if any(kgs.values()) else None),
-        "params": {k: getattr(args, k) for k in ("context", "edit_scope", "chunk_tokens", "chunk_overlap", "alias_threshold",
+        "params": {k: getattr(args, k) for k in ("extract", "max_tokens", "context", "edit_scope", "chunk_tokens",
+                                                 "chunk_overlap", "alias_threshold",
                                                  "relation_threshold", "no_embed",
                                                  "title_threshold", "content_threshold", "lookback")},
     }
@@ -482,6 +502,11 @@ def main():
     ap.add_argument("--edit-scope", choices=["section", "hunks"], default="section",
                     help="--label kg: build the two edit graphs from the whole old / new section (default) or "
                          "only from the changed sentences (ablation)")
+    ap.add_argument("--extract", choices=["facts", "records"], default="facts",
+                    help="--label kg: facts = old KGC fact JSON (default); records = MiniRAG entity/relationship "
+                         "records (ablation)")
+    ap.add_argument("--max-tokens", type=int, default=8192,
+                    help="--label kg: cap on each extraction answer (0 = server default)")
     ap.add_argument("--chunk-tokens", type=int, default=1200, help="MiniRAG chunk size (tiktoken gpt-4o tokens)")
     ap.add_argument("--chunk-overlap", type=int, default=100, help="MiniRAG chunk overlap (tokens)")
     ap.add_argument("--relation-threshold", type=float, default=0.8,
