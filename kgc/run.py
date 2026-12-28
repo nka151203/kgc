@@ -47,6 +47,7 @@ Usage
   python CDC/kgc/run.py --edit-scope hunks  # ablation: edit graphs from the changed sentences only
   python CDC/kgc/run.py --extract records   # ablation: MiniRAG records instead of facts
   python CDC/kgc/run.py --label llm         # ablation: the LLM classifies
+  python CDC/kgc/run.py --config my_config.py   # hyperparameters from a copy of kgc/config.py
   python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg/metrics.json
 
 The LLM cache is CDC/result/kgc/<model>/llm_cache.jsonl (shared by every
@@ -300,7 +301,7 @@ def run_llm(args, annotations, doc_keys, titles, out_dir):
         "llm_model": os.environ.get("LLM_MODEL_NAME"),
         "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME") if embedder else None,
         "versions": args.versions, "docs": len(doc_keys), "context": args.context, "label": args.label,
-
+        "config": args.config_file,
         "changed_sections": len(units), "match_types": match_types, "context_requests": len(ctx_jobs),
         "pair_requests": len(pair_jobs), "verify_requests": len(verify_jobs),
         "context_facts": sum(len(v) for v in ctx_facts.values()),
@@ -481,6 +482,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         "edit_requests": len(prompts), "empty_extractions": n_empty, "request_failures": n_request_fail,
         "answers_at_max_tokens": n_capped, "salvaged_answers": n_salvaged, "check_failures": n_check_fail,
         "graph": dict(graph_totals),
+        "config": args.config_file,
         "params": {k: getattr(args, k) for k in ("extract", "max_tokens", "no_infobox", "edit_scope", "chunk_tokens",
                                                  "chunk_overlap", "node_merge_threshold", "edge_merge_threshold",
                                                  "edge_ask_threshold",
@@ -493,46 +495,70 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     print(f"\nresults: {run_dir}")
 
 
+def load_config(path: Path | None):
+    """kgc/config.py, with the names a --config file sets replacing its values."""
+    import importlib.util
+    from kgc import config as base
+    names = {k: getattr(base, k) for k in dir(base) if k.isupper()}
+    if path is None:
+        return names, "kgc/config.py"
+    spec = importlib.util.spec_from_file_location("kgc_user_config", path)
+    if spec is None or spec.loader is None:
+        sys.exit(f"--config: cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    unknown = sorted(k for k in dir(mod) if k.isupper() and k not in names)
+    if unknown:
+        sys.exit(f"--config {path}: unknown names {unknown} (see kgc/config.py)")
+    names.update({k: getattr(mod, k) for k in dir(mod) if k.isupper()})
+    return names, str(path)
+
+
 def main():
-    ap = argparse.ArgumentParser(description="KGC: conflict detection between v0 and vk with a fact KG")
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path, default=None,
+                     help="Python file of hyperparameters (the form of kgc/config.py); flags still override it")
+    cfg, cfg_name = load_config(pre.parse_known_args()[0].config)
+    ap = argparse.ArgumentParser(description="KGC: conflict detection between v0 and vk with a fact KG",
+                                 parents=[pre])
     ap.add_argument("--data", type=Path, default=CDC_DIR / "dataset" / "data")
     ap.add_argument("--versions", nargs="+", default=["v1", "v2", "v3"])
     ap.add_argument("--out", type=Path, default=CDC_DIR / "result" / "kgc")
     ap.add_argument("--env", type=Path, default=CDC_DIR / ".env")
-    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--workers", type=int, default=cfg["WORKERS"])
     ap.add_argument("--limit-docs", type=int, default=None)
-    ap.add_argument("--context", choices=["full", "tables", "none"], default="full",
+    ap.add_argument("--context", choices=["full", "tables", "none"], default=cfg["CONTEXT"],
                     help="--label llm: the article's KG from every unit of v0, from its tables / infobox only, or none")
     ap.add_argument("--label", choices=["kg", "llm"], default="kg",
                     help="kg: MiniRAG-style extraction, labels from a graph diff, no LLM classification; "
                          "llm: fact pairs + LLM verification of every candidate (ablation)")
-    ap.add_argument("--edit-scope", choices=["section", "hunks"], default="section",
+    ap.add_argument("--edit-scope", choices=["section", "hunks"], default=cfg["EDIT_SCOPE"],
                     help="--label kg: build the two edit graphs from the whole old / new section (default) or "
                          "only from the changed sentences (ablation)")
-    ap.add_argument("--extract", choices=["facts", "records"], default="facts",
+    ap.add_argument("--extract", choices=["facts", "records"], default=cfg["EXTRACT"],
                     help="--label kg: facts = old KGC fact JSON (default); records = MiniRAG entity/relationship "
                          "records (ablation)")
-    ap.add_argument("--max-tokens", type=int, default=8192,
+    ap.add_argument("--max-tokens", type=int, default=cfg["MAX_TOKENS"],
                     help="--label kg: cap on each extraction answer (0 = server default)")
-    ap.add_argument("--chunk-tokens", type=int, default=1200, help="MiniRAG chunk size (tiktoken gpt-4o tokens)")
-    ap.add_argument("--chunk-overlap", type=int, default=100, help="MiniRAG chunk overlap (tokens)")
-    ap.add_argument("--no-infobox", action="store_true",
+    ap.add_argument("--chunk-tokens", type=int, default=cfg["CHUNK_TOKENS"], help="MiniRAG chunk size (tiktoken gpt-4o tokens)")
+    ap.add_argument("--chunk-overlap", type=int, default=cfg["CHUNK_OVERLAP"], help="MiniRAG chunk overlap (tokens)")
+    ap.add_argument("--no-infobox", action="store_true", default=cfg["NO_INFOBOX"],
                     help="--label kg: edit graphs from the section only, without the infobox as context (ablation)")
-    ap.add_argument("--node-merge-threshold", type=float, default=0.95,
+    ap.add_argument("--node-merge-threshold", type=float, default=cfg["NODE_MERGE_THRESHOLD"],
                     help="--label kg: two normalized node names merge above this fuzzy score (difflib ratio)")
-    ap.add_argument("--edge-merge-threshold", type=float, default=0.9,
+    ap.add_argument("--edge-merge-threshold", type=float, default=cfg["EDGE_MERGE_THRESHOLD"],
                     help="--label kg: statements between two nodes merge above this relation cosine")
-    ap.add_argument("--edge-ask-threshold", type=float, default=0.8,
+    ap.add_argument("--edge-ask-threshold", type=float, default=cfg["EDGE_ASK_THRESHOLD"],
                     help="--label kg: between this cosine and --edge-merge-threshold, a yes/no SLM question decides")
-    ap.add_argument("--check-max-tokens", type=int, default=16,
+    ap.add_argument("--check-max-tokens", type=int, default=cfg["CHECK_MAX_TOKENS"],
                     help="--label kg: cap on each yes/no answer (0 = server default)")
-    ap.add_argument("--max-candidates", type=int, default=12, help="claims sent to the verifier per paragraph")
-    ap.add_argument("--top-k", type=int, default=3, help="related KG facts shown per claim")
-    ap.add_argument("--sim-threshold", type=float, default=0.5,
+    ap.add_argument("--max-candidates", type=int, default=cfg["MAX_CANDIDATES"], help="claims sent to the verifier per paragraph")
+    ap.add_argument("--top-k", type=int, default=cfg["TOP_K"], help="related KG facts shown per claim")
+    ap.add_argument("--sim-threshold", type=float, default=cfg["SIM_THRESHOLD"],
                     help="subject+relation similarity for facts not linked in the KG")
-    ap.add_argument("--alias-threshold", type=float, default=0.9,
+    ap.add_argument("--alias-threshold", type=float, default=cfg["ALIAS_THRESHOLD"],
                     help="--label llm: embedding cosine to merge entity aliases")
-    ap.add_argument("--no-embed", action="store_true",
+    ap.add_argument("--no-embed", action="store_true", default=cfg["NO_EMBED"],
                     help="graphs without embeddings (character similarity only); linking still uses them")
     ap.add_argument("--title-threshold", type=float, default=0.8, help="WikiSTAR linker")
     ap.add_argument("--content-threshold", type=float, default=0.99, help="WikiSTAR linker")
@@ -540,6 +566,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--eval-only", type=Path, metavar="METRICS_JSON")
     args = ap.parse_args()
+    args.config_file = cfg_name
 
     if args.eval_only:
         print_report(json.loads(args.eval_only.read_text(encoding="utf-8")))

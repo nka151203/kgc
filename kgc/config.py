@@ -1,0 +1,40 @@
+"""
+Hyperparameters of KGC (kgc/run.py): one place to tune them.
+
+Precedence: a command-line flag > the file given with --config > this file.
+To try a setting, copy this file, edit the copy and run
+    python CDC/kgc/run.py --config my_config.py
+Only the names written in the copy change; the others keep the values below.
+metrics.json records every value used (run.params) and the config file.
+
+None of these values is fitted on the HKGC gold labels.
+The WikiSTAR linker thresholds (--title-threshold, --content-threshold,
+--lookback) are not here: they are WikiSTAR's own and must stay equal for
+every method, so that all of them classify the same section pairs.
+"""
+
+# ---- run ----
+WORKERS = 4                  # parallel LLM requests
+
+# ---- extraction (one call per chunk) ----
+EXTRACT = "facts"            # "facts" (old KGC fact JSON) or "records" (MiniRAG records, ablation)
+EDIT_SCOPE = "section"       # "section": whole old / new section; "hunks": changed sentences only (ablation)
+NO_INFOBOX = False           # True: no infobox as context in the extraction prompt (ablation)
+CHUNK_TOKENS = 1200          # MiniRAG chunk size (tiktoken gpt-4o tokens)
+CHUNK_OVERLAP = 100          # MiniRAG chunk overlap (tokens)
+MAX_TOKENS = 8192            # cap on each extraction answer (0 = server default)
+
+# ---- graph diff (kgc/graphdiff.py) ----
+NODE_MERGE_THRESHOLD = 0.95  # two normalized node names merge above this fuzzy score (difflib ratio)
+EDGE_MERGE_THRESHOLD = 0.95   # statements between two nodes merge above this relation cosine;
+                             # also the "same relation" bar of a substitution
+EDGE_ASK_THRESHOLD = 0.75     # between this cosine and EDGE_MERGE_THRESHOLD: one yes/no SLM question
+CHECK_MAX_TOKENS = 16        # cap on each yes/no answer (0 = server default)
+NO_EMBED = False             # True: no embeddings in the graphs (relations equal only after normalization)
+
+# ---- --label llm (ablation: the LLM classifies) ----
+CONTEXT = "full"             # the article's KG from every unit of v0, its tables only, or none
+ALIAS_THRESHOLD = 0.9        # embedding cosine to merge entity aliases in the article KG
+TOP_K = 3                    # related KG facts shown per claim
+MAX_CANDIDATES = 12          # claims sent to the verifier per paragraph
+SIM_THRESHOLD = 0.5          # minimum similarity of a related KG fact

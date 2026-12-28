@@ -19,6 +19,7 @@ CDC/
 │   └── llm_json.py           # đọc JSON từ output LLM
 ├── kgc/                      # KGC (v0 vs vk, cùng đầu vào/đầu ra với WikiSTAR)
 │   ├── run.py                # pipeline + CLI
+│   ├── config.py             # hyperparameter (tune ở đây, hoặc --config bản copy)
 │   ├── chunking.py           # cắt chunk theo token như MiniRAG (1200, chồng lấn 100)
 │   ├── facts.py              # trích fact (định dạng KGC cũ) -> node + cạnh của đồ thị
 │   ├── minirag.py            # đồ thị thực thể–section (gộp theo tên); record MiniRAG cho --extract records
@@ -190,18 +191,20 @@ Mục tiêu là chạy được với **SLM**. WikiSTAR đưa nguyên section c�
 
      | Cosine | Làm gì |
      |---|---|
-     | `> --edge-merge-threshold` (0,9) | gộp luôn |
-     | từ `--edge-ask-threshold` (0,8) đến 0,9 | **1 câu hỏi có/không cho SLM**, "hai câu có cùng nghĩa không?": có → gộp, không → giữ riêng |
-     | `≤ 0,8`, hoặc khác chiều | không gộp |
+     | `> EDGE_MERGE_THRESHOLD` (0,95) | gộp luôn |
+     | từ `EDGE_ASK_THRESHOLD` (0,75) đến 0,95 | **1 câu hỏi có/không cho SLM**, "hai câu có cùng nghĩa không?": có → gộp, không → giữ riêng |
+     | `≤ 0,75`, hoặc khác chiều | không gộp |
+
+     (Giá trị lấy từ `kgc/config.py`.)
    - **Đọc thay đổi**, chỉ ở những chỗ diff đổi chữ:
-     - **thay thế**: một node chỉ có ở bản cũ (T) và một node chỉ có ở bản mới (U) cùng nối với **một node giữ nguyên, bằng cùng quan hệ** (cùng chiều, cosine > 0,9; không hỏi SLM). Nghĩa là U đã thay chỗ T. Code so giá trị chuẩn hóa (ngày, số, khoảng thời gian): tương thích thì chỉ là viết lại (`3 May 1901` → `3/5/1901`), không thì là conflict theo loại của T/U;
+     - **thay thế**: một node chỉ có ở bản cũ (T) và một node chỉ có ở bản mới (U) cùng nối với **một node giữ nguyên, bằng cùng quan hệ** (cùng chiều, cosine > `EDGE_MERGE_THRESHOLD`; không hỏi SLM). Nghĩa là U đã thay chỗ T. Code so giá trị chuẩn hóa (ngày, số, khoảng thời gian): tương thích thì chỉ là viết lại (`3 May 1901` → `3/5/1901`), không thì là conflict theo loại của T/U;
      - **hai câu giữa cùng hai node giữ nguyên** vẫn tách sau khi gộp cạnh (một câu chỉ có ở bản cũ, một câu chỉ có ở bản mới), ở chỗ diff đổi chữ: quan hệ đã đổi. Câu hỏi có/không ở bước gộp cạnh là **câu hỏi duy nhất** gửi cho SLM sau bước trích;
      - **xóa**: node chỉ có ở bản cũ, không bị thay, và section mới không còn nhắc tới.
 
    | Kết quả so | Nhãn |
    |---|---|
    | thay thế, giá trị khác | `{TIME, PERSON, LOCATION, QUANTITY, EVENT}_CONFLICT` theo loại của node |
-   | hai câu giữa cùng hai node vẫn tách sau khi gộp cạnh (cosine ≤ 0,8, khác chiều, hoặc SLM nói "không") | `EVENT_CONFLICT` |
+   | hai câu giữa cùng hai node vẫn tách sau khi gộp cạnh (cosine ≤ `EDGE_ASK_THRESHOLD`, khác chiều, hoặc SLM nói "không") | `EVENT_CONFLICT` |
    | node cũ không bị thay và section mới không còn nhắc tới, hoặc mất dấu `[^N]` | `INFO_LOSS` |
    | không có gì ở trên | `NO_CHANGE` → `PARAPHRASE` |
 
@@ -228,10 +231,17 @@ python CDC/kgc/run.py --label llm                # ablation: LLM phân loại
 python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg/metrics.json
 ```
 
-Tuỳ chọn: `--no-infobox`, `--edit-scope` (`section`/`hunks`), `--extract` (`facts`/`records`). Siêu tham số:
+**Hyperparameter nằm trong `kgc/config.py`**, gom một chỗ để tune. Thứ tự ưu tiên: cờ dòng lệnh > file `--config` > `kgc/config.py`. Để thử một cấu hình, copy file, sửa các tên cần đổi (các tên khác giữ giá trị mặc định), rồi chạy:
+```bash
+cp CDC/kgc/config.py my_config.py      # sửa vài dòng trong bản copy
+python CDC/kgc/run.py --config my_config.py
+```
+Tên không có trong `kgc/config.py` sẽ bị báo lỗi, để tránh gõ sai. `metrics.json` ghi file config (`run.config`) và mọi giá trị đã dùng (`run.params`). Ba ngưỡng của linker WikiSTAR (`--title-threshold`, `--content-threshold`, `--lookback`) **không** nằm trong config: chúng phải giống nhau cho mọi phương pháp để tất cả cùng phân loại một tập cặp section.
+
+Tuỳ chọn: `--no-infobox`, `--edit-scope` (`section`/`hunks`), `--extract` (`facts`/`records`). Siêu tham số (tên trong `kgc/config.py` viết hoa, cờ tương ứng viết thường có gạch ngang):
 - trích xuất: `--max-tokens` (8192; 0 = mặc định của server), `--chunk-tokens` (1200) và `--chunk-overlap` (100) của MiniRAG;
 - gộp node: `--node-merge-threshold` (0,95, fuzzy score trên tên chuẩn hóa);
-- cạnh và câu hỏi: `--edge-merge-threshold` (0,9, gộp luôn), `--edge-ask-threshold` (0,8, từ đây đến 0,9 thì hỏi SLM), `--check-max-tokens` (16, trần của mỗi câu trả lời có/không);
+- cạnh và câu hỏi: `--edge-merge-threshold` (0,95, gộp luôn), `--edge-ask-threshold` (0,75, từ đây đến 0,95 thì hỏi SLM), `--check-max-tokens` (16, trần của mỗi câu trả lời có/không);
 - linker (giống WikiSTAR): `--title-threshold`, `--content-threshold`, `--lookback`.
 
 Chỉ dùng cho `--label llm`: `--context`, `--alias-threshold`, `--top-k`, `--max-candidates`, `--sim-threshold`.
@@ -245,7 +255,7 @@ Chỉ dùng cho `--label llm`: `--context`, `--alias-threshold`, `--top-k`, `--m
 | Trước đây: KG cả bài v0 (dựng lại cho mỗi cặp) | 4.047 | 1.554 | 5,05 triệu | 2,78 triệu |
 | WikiSTAR | 538 request phân loại | 538 | – | – |
 
-Thêm vào đó là các **câu hỏi có/không về hai câu**, mỗi câu khoảng 150–400 token input, output tối đa `--check-max-tokens` (16) token. Số câu hỏi chỉ biết sau khi trích, và được in ở báo cáo (`yes/no questions to the SLM`). Chỉ cặp câu có cosine trong khoảng 0,8–0,9 mới được hỏi, nên số câu hỏi phụ thuộc vào mô hình embedding.
+Thêm vào đó là các **câu hỏi có/không về hai câu**, mỗi câu khoảng 150–400 token input, output tối đa `--check-max-tokens` (16) token. Số câu hỏi chỉ biết sau khi trích, và được in ở báo cáo (`yes/no questions to the SLM`). Chỉ cặp câu có cosine trong khoảng `EDGE_ASK_THRESHOLD`–`EDGE_MERGE_THRESHOLD` (0,75–0,95) mới được hỏi, nên số câu hỏi phụ thuộc vào mô hình embedding.
 
 So với KG cả bài, KGC trích ít văn bản hơn khoảng 2,6 lần, nên token output (phần làm SLM chạy lâu) giảm tương ứng. Infobox làm mỗi prompt dài thêm khoảng 700 token input, nhưng không thêm output.
 

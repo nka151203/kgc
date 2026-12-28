@@ -38,6 +38,7 @@ import difflib
 import re
 from collections import Counter
 
+from . import config as C
 from .graph import _dot, _unit
 from .minirag import TYPE_TO_LABEL, EntityGraph, canon_name
 from .prompts import SAME_RELATION_PROMPT
@@ -90,7 +91,7 @@ def _is_time(g_votes: Counter, value) -> bool:
     return (v is not None and v[0] == "date") or (bool(g_votes) and g_votes.most_common(1)[0][0] == "time")
 
 
-def merge_nodes(graphs: list[EntityGraph], threshold: float = 0.95) -> dict:
+def merge_nodes(graphs: list[EntityGraph], threshold: float = C.NODE_MERGE_THRESHOLD) -> dict:
     """node -> representative, over every node of ``graphs`` (fuzzy > threshold
     on normalized names; time names only identical; numbers must be equal)."""
     values, info = {}, {}
@@ -141,8 +142,10 @@ class SectionDiff:
     set_edge_answers() -> findings()."""
 
     def __init__(self, g_old: EntityGraph, g_new: EntityGraph, old_section: str, new_section: str,
-                 hunks: list[dict], new_text: str, embed_fn, node_merge_threshold: float = 0.95,
-                 edge_merge_threshold: float = 0.9, edge_ask_threshold: float = 0.8):
+                 hunks: list[dict], new_text: str, embed_fn,
+                 node_merge_threshold: float = C.NODE_MERGE_THRESHOLD,
+                 edge_merge_threshold: float = C.EDGE_MERGE_THRESHOLD,
+                 edge_ask_threshold: float = C.EDGE_ASK_THRESHOLD):
         self.hunks, self.new_text, self.new_section = hunks, new_text, new_section
         self.embed_fn, self.edge_merge_threshold, self.edge_ask_threshold = \
             embed_fn, edge_merge_threshold, edge_ask_threshold
