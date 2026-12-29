@@ -8,6 +8,7 @@ CDC/
 ├── dataset/
 │   └── data/                 # bản copy đầy đủ HKGC dataset_synth (65 bài, dùng toàn bộ để eval)
 ├── common/
+│   ├── config.py             # cài đặt dùng chung cho mọi phương pháp (THINKING = "off")
 │   ├── llm.py                # client LLM/embedding dùng chung + đếm request/token
 │   ├── evaluate.py           # chấm điểm chuẩn theo annotation HKGC (mọi phương pháp)
 │   ├── parse.py              # chia đoạn đúng như HKGC (+ bảng, infobox)
@@ -57,6 +58,16 @@ EMBEDDING_URL_BASE=https://api.openai.com/v1
 EMBEDDING_MODEL_NAME=text-embedding-3-small
 EMBEDDING_API_KEY=sk-...
 ```
+
+**Thinking mặc định tắt** cho mọi phương pháp (WikiSTAR, diff_llm, KGC): cả ba gọi LLM qua `ChatLLM` trong `common/llm.py`, và đọc cùng một giá trị `THINKING` trong **`common/config.py`** (file config dùng chung; hyperparameter riêng của KGC vẫn ở `kgc/config.py`):
+
+| `THINKING` | Request gửi đi |
+|---|---|
+| `"off"` (mặc định) | thêm `"chat_template_kwargs": {"enable_thinking": false}`: cách tắt thinking của vLLM / SGLang cho model kiểu Qwen3 |
+| `"on"` | cùng trường đó, giá trị `true` |
+| `"server"` | không gửi trường nào, dùng mặc định của server; dùng cho API từ chối trường này (ví dụ API của OpenAI) |
+
+Giá trị này nằm trong khoá cache, nên câu trả lời tạo với cài đặt khác không bị dùng lại. Nó được ghi vào `metrics.json` (`llm_usage.thinking`) và in ở dòng `--- LLM usage ---`.
 
 ## Baseline WikiSTAR
 

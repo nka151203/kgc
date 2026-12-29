@@ -18,6 +18,15 @@ same way everywhere. ``ChatLLM.usage`` counts:
 
 Embedding requests are NOT counted.
 
+Thinking (THINKING in common/config.py, the same for every method):
+  off     (default) every request asks the model not to think:
+          "chat_template_kwargs": {"enable_thinking": false} (vLLM / SGLang chat
+          templates of Qwen3-style models)
+  on      the same field set to true
+  server  no field sent: the server's default (for APIs that reject the field)
+The setting is part of the cache key, so answers made with another setting are
+not reused.
+
 At the end of a run, put ``llm.usage.to_dict()`` into the method's
 ``metrics.json`` under the key ``"llm_usage"`` and print it with
 ``print_llm_usage``.
@@ -117,6 +126,7 @@ class LLMUsage:
         self.completion_tokens = 0
         self.reasoning_tokens = 0
         self.requests_without_usage = 0
+        self.thinking: str | None = None
         self.prompt_tokens_each: list[int] = []      # input length of every request (SLM context budget)
         self.completion_tokens_each: list[int] = []  # output length of every request (generation time)
 
@@ -151,6 +161,7 @@ class LLMUsage:
             "reasoning_tokens": self.reasoning_tokens,
             "total_tokens": self.prompt_tokens + self.completion_tokens,
             "requests_without_usage": self.requests_without_usage,
+            "thinking": self.thinking,
             "prompt_tokens_per_request": _distribution(self.prompt_tokens_each),
             "completion_tokens_per_request": _distribution(self.completion_tokens_each),
         }
@@ -169,7 +180,8 @@ def print_llm_usage(usage: dict | None) -> None:
     if not usage:
         print("  (not recorded)")
         return
-    print(f"  requests={usage['llm_requests']}  (api_calls_this_run={usage['api_calls_this_run']}, "
+    print(f"  thinking={usage.get('thinking') or 'not recorded'}  requests={usage['llm_requests']}  "
+          f"(api_calls_this_run={usage['api_calls_this_run']}, "
           f"cache_hits={usage['cache_hits']}, failed={usage['failed_requests']})")
     print(f"  input_tokens={usage['prompt_tokens']:,}  output_tokens={usage['completion_tokens']:,}  "
           f"(reasoning={usage['reasoning_tokens']:,})  total_tokens={usage['total_tokens']:,}")
@@ -188,6 +200,11 @@ def print_llm_usage(usage: dict | None) -> None:
 # --------------------------------------------------------------------------- #
 # Clients
 # --------------------------------------------------------------------------- #
+THINKING_BODY = {"off": {"chat_template_kwargs": {"enable_thinking": False}},
+                 "on": {"chat_template_kwargs": {"enable_thinking": True}},
+                 "server": {}}
+
+
 class ChatLLM:
     """OpenAI-compatible /chat/completions client (LLM_URL_BASE / _MODEL_NAME / _API_KEY)
     with an on-disk cache and usage accounting."""
@@ -200,6 +217,11 @@ class ChatLLM:
         self.cache_path = cache_path
         self.cache: dict[str, dict] = {}
         self.usage = LLMUsage()
+        from common.config import THINKING
+        self.thinking = str(THINKING).strip().lower()
+        if self.thinking not in THINKING_BODY:
+            raise ValueError(f"common/config.py THINKING must be one of {sorted(THINKING_BODY)}, not {THINKING!r}")
+        self.usage.thinking = self.thinking
         self._lock = threading.Lock()
         if cache_path is not None and cache_path.exists():
             for line in cache_path.read_text(encoding="utf-8").splitlines():
@@ -213,8 +235,10 @@ class ChatLLM:
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def chat(self, messages: list[dict], **params) -> tuple[str, dict | None]:
-        """Send ``messages`` (plus any extra body fields in ``params``).
-        Returns ``(text, usage)``; usage may be None if the API gives none."""
+        """Send ``messages`` (plus any extra body fields in ``params``, and the
+        thinking field of common/config.py). Returns ``(text, usage)``; usage may be None if the API
+        gives none."""
+        params = {**THINKING_BODY[self.thinking], **params}
         key = self._key(messages, params)
         cached = self.cache.get(key)
         if cached is not None:
@@ -238,7 +262,8 @@ class ChatLLM:
         return text, usage
 
     def complete(self, prompt: str, **params) -> tuple[str, dict | None]:
-        """Single user message, nothing else (the WikiSTAR request body when no params)."""
+        """Single user message, nothing else (the WikiSTAR request body when no params,
+        plus the thinking field of common/config.py)."""
         return self.chat([{"role": "user", "content": prompt}], **params)
 
 
