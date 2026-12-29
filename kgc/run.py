@@ -29,16 +29,19 @@ every label comes from the diff of two small graphs.
                 to ablate). No graph of the whole article. Entity nodes linked
                 to section nodes, merged by name only (time: identical name).
                 --max-tokens caps each answer.
-  4. graph diff (kgc/graphdiff.py): nodes merged on normalized names only
+  4. graph diff (kgc/graphdiff.py): nodes merged on normalized names
                 (fuzzy > --node-merge-threshold 0.95; time names identical;
-                names with numbers need the same numbers); statements between
-                two nodes merged above --edge-merge-threshold 0.95 (the only use
-                of embeddings), between --edge-ask-threshold 0.75 and 0.95 after a
-                yes/no SLM question. An old-only node replaced by a new-only one
-                on the same kept node and relation -> {TYPE}_CONFLICT unless code
-                finds the same typed value; old and new statements still apart
-                between kept nodes -> EVENT_CONFLICT; old
-                node gone and not mentioned any more, or [^N] gone -> INFO_LOSS;
+                names with numbers need the same numbers), then aligned by the
+                SLM (name cosine > --node-ask-threshold 0.7: "same entity?").
+                A conflict label needs a decision: an old-only node replaced
+                by a new-only one -> {TYPE}_CONFLICT when code finds different
+                typed values (dates, numbers with the same unit) or different
+                numbers in the names, else when the SLM says "not the same
+                entity"; statements between kept nodes merged above
+                --edge-merge-threshold 0.95, an old one left apart in a changed
+                sentence and its closest new one (cosine > --edge-ask-threshold
+                0.5) -> "can both be true?", "no" -> EVENT_CONFLICT; old node
+                gone and not mentioned any more, or [^N] gone -> INFO_LOSS;
                 none -> NO_CHANGE
   5. predict  : section labels -> paragraphs with WikiSTAR's projection
 
@@ -510,9 +513,17 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     node_answers = ask({k: sd.node_prompts(titles_of[k]) for k, sd in diffs.items()}, "same-entity")
     for k, sd in diffs.items():
         sd.set_node_answers(node_answers[k])
-    answers = ask({k: sd.edge_prompts(titles_of[k]) for k, sd in diffs.items()}, "same-relation")
+    # then, in one round: substitutions code could not decide ("same entity?") and
+    # statements left apart between two kept nodes ("can both be true?")
+    jobs, n_verify = {}, {}
     for k, sd in diffs.items():
-        sd.set_edge_answers(answers[k])
+        v = sd.verify_prompts(titles_of[k])
+        n_verify[k] = len(v)
+        jobs[k] = v + sd.edge_prompts(titles_of[k])
+    answers = ask(jobs, "same-entity / same-relation")
+    for k, sd in diffs.items():
+        sd.set_verify_answers(answers[k][:n_verify[k]])
+        sd.set_edge_answers(answers[k][n_verify[k]:])
 
     # ---- 5. labels ----
     pred_by_section, records = {}, []
@@ -629,7 +640,8 @@ def main():
     ap.add_argument("--edge-merge-threshold", type=float, default=cfg["EDGE_MERGE_THRESHOLD"],
                     help="--label kg: statements between two nodes merge above this relation cosine")
     ap.add_argument("--edge-ask-threshold", type=float, default=cfg["EDGE_ASK_THRESHOLD"],
-                    help="--label kg: between this cosine and --edge-merge-threshold, a yes/no SLM question decides")
+                    help="--label kg: an original statement left apart and its closest revised one above this "
+                         "cosine -> one yes/no SLM question; only a 'no' gives EVENT_CONFLICT")
     ap.add_argument("--check-max-tokens", type=int, default=cfg["CHECK_MAX_TOKENS"],
                     help="--label kg: cap on each yes/no answer (0 = server default)")
     ap.add_argument("--max-candidates", type=int, default=cfg["MAX_CANDIDATES"], help="claims sent to the verifier per paragraph")

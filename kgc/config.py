@@ -36,7 +36,9 @@ NODE_ASK_THRESHOLD = 0.7     # graph alignment: an original-only and a revised-o
 NODE_ASK_TOP_K = 2           # at most this many candidates (best cosine first) asked per original-only node
 EDGE_MERGE_THRESHOLD = 0.95   # statements between two nodes merge above this relation cosine;
                              # also the "same relation" bar of a substitution
-EDGE_ASK_THRESHOLD = 0.75     # between this cosine and EDGE_MERGE_THRESHOLD: one yes/no SLM question
+EDGE_ASK_THRESHOLD = 0.5      # an original statement left apart (in a changed sentence) and its closest revised
+                             # one above this cosine: one yes/no SLM question ("can both be true?"), only "no" ->
+                             # EVENT_CONFLICT; at or below it: unrelated statements, no question, no label
 CHECK_MAX_TOKENS = 16        # cap on each yes/no answer (0 = server default)
 NO_EMBED = False             # True: no embeddings in the graphs (relations equal only after normalization)
 

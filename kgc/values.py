@@ -12,7 +12,8 @@ independent form; this module only parses that form and compares values.
                        text does not state it: "1907-X-X-X:X AUTUMN-WINTER X",
                        "1907-12-12-X:X X NIGHT", "X-X-X-X:X SPRING X".
   duration             ISO 8601 ("P170D", "P3M", "PT45M", "PT1H")
-  number               plain decimal ("1500", "2.5")
+  number               plain decimal ("1500", "2.5"), with the rest of the
+                       quantity's text as its unit ("1200|KHOẢNG QUÂN")
 
 Two dates are compatible when every part both give is equal (one may be more
 specific): a season is compatible with the same season or a transition that
@@ -66,7 +67,7 @@ def _split_tags(s: str) -> tuple[str, tuple | None, str | None]:
 
 def parse_value(v) -> tuple | None:
     """("date", (Y, M, D, h, m, season, part of day)) with None for unknown parts, ("duration",
-    (months, days, seconds)), ("number", float), or None (not a typed value)."""
+    (months, days, seconds)), ("number", float, unit or None), or None (not a typed value)."""
     if v is None:
         return None
     s = str(v).strip().upper()
@@ -92,8 +93,9 @@ def parse_value(v) -> tuple | None:
     if m and s not in ("P", "PT") and not s.endswith("T"):
         y, mo, w, d, h, mi, sec = (float(x) if x else 0.0 for x in m.groups())
         return "duration", (y * 12 + mo, w * 7 + d, h * 3600 + mi * 60 + sec)
-    if _NUM.match(s):
-        return "number", float(s)
+    num, _, unit = s.partition("|")
+    if _NUM.match(num.strip()):
+        return "number", float(num.strip()), (" ".join(unit.split()) or None)
     return None
 
 
@@ -113,17 +115,25 @@ def canonical_date(s) -> str | None:
 _NUMBER_IN = re.compile(r"(?<![\w.,])(\d{1,3}(?:([.,])\d{3})(?:\2\d{3})*|\d+(?:[.,]\d+)?)(?![\w]|[.,]\d)")
 
 
+_UNIT_WORD = re.compile(r"\w+|[^\w\s.,;:!?()\[\]{}\"'\-–—/]", flags=re.UNICODE)   # words and symbols (%, °), no punctuation
+
+
 def number_value(text) -> str | None:
-    """The one number written in a quantity ("khoảng 1.200 quân" -> "1200", "2,5 km"
-    -> "2.5", "1,500 troops" -> "1500"), in the plain form parse_value reads; None
-    when the text holds no number or more than one (then names are compared)."""
-    found = _NUMBER_IN.findall(str(text or ""))
+    """The one number written in a quantity with the rest of its text as the unit
+    ("khoảng 1.200 quân" -> "1200|khoảng quân", "2,5 km" -> "2.5|km", "1,500
+    troops" -> "1500|troops"), in the form parse_value reads; None when the text
+    holds no number or more than one (then names are compared). The unit is not
+    interpreted: two quantities are compared by code only when their units are
+    written the same (kgc/values.py decide)."""
+    text = str(text or "")
+    found = list(_NUMBER_IN.finditer(text))
     if len(found) != 1:
         return None
-    s, sep = found[0]
-    if sep:                                   # 1.200 / 1,500 / 1.200.000: thousands
-        return s.replace(sep, "")
-    return s.replace(",", ".")                # 2,5 / 2.5: decimal
+    m = found[0]
+    s, sep = m.group(1), m.group(2)
+    num = s.replace(sep, "") if sep else s.replace(",", ".")     # 1.200 / 1,500: thousands; 2,5: decimal
+    unit = " ".join(w.casefold() for w in _UNIT_WORD.findall(text[:m.start()] + " " + text[m.end():]))
+    return f"{num}|{unit}" if unit else num
 
 
 def entity_value(name, typ: str | None) -> str | None:
@@ -141,10 +151,25 @@ def date_value(obj) -> str | None:
     return canonical_date(obj)
 
 
+def decide(a: tuple | None, b: tuple | None) -> bool | None:
+    """Can code tell whether two typed values say the same? True (compatible),
+    False (they differ), None (code cannot tell: a value is missing, the kinds
+    differ, or two quantities are written with different units: "3 ngày" /
+    "3 tháng", "1.200 quân" / "1.200 lính")."""
+    if a is None or b is None or a[0] != b[0]:
+        return None
+    if a[0] == "number" and a[2] and b[2] and a[2] != b[2]:
+        return None
+    return compatible(a, b)
+
+
 def compatible(a: tuple | None, b: tuple | None) -> bool:
-    """Same kind and the same value (dates: every part both give is equal)."""
+    """Same kind and the same value (dates: every part both give is equal; numbers:
+    the same number, and the same unit when both write one)."""
     if a is None or b is None or a[0] != b[0]:
         return False
+    if a[0] == "number":
+        return a[1] == b[1] and (not a[2] or not b[2] or a[2] == b[2])
     if a[0] == "date":
         *na, sa, pa = a[1]
         *nb, sb, pb = b[1]

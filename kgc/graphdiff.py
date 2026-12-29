@@ -21,20 +21,23 @@ each revision is only context in the extraction prompt; no fact comes from it.
                    --node-ask-top-k (2) per original node -> one yes/no SLM
                    question ("same entity, only worded differently?"). Yes
                    answers are matched 1:1, best cosine first, and merged.
-  2. merge edges   between two kept nodes,
-                   statements of the same direction whose relations are equal
-                   after normalization or have cosine > --edge-merge-threshold
-                   (0.95) merge; with --edge-ask-threshold (0.75) < cosine <= 0.95
-                   one yes/no question to the SLM decides ("same meaning?");
-                   lower cosine or another direction: they stay apart.
-  3. read the diff, only where the sentence diff changed words:
+  2. merge edges   between two kept nodes, statements of the same direction
+                   whose relations are equal after normalization or have
+                   cosine > --edge-merge-threshold (0.95) merge.
+  3. read the diff, only where the sentence diff changed words. A conflict
+     label needs a decision by code or a "no" of the SLM, never a low cosine:
      substitution  an old-only node T and a new-only node U hang on the same
-                   kept node by the same relation (cosine > 0.9): U took T's
-                   place. Code compares typed values (dates, numbers,
-                   durations): compatible -> the same fact reworded; else
-                   -> {TYPE}_CONFLICT (type of T / U)
-     statements    two kept nodes with an original statement and a revised one
-                   still apart after edge merging -> EVENT_CONFLICT
+                   kept node by the same relation (cosine > 0.95): U took T's
+                   place. pairing: the same in one hunk without a kept node.
+                   Decided by code when it can (different / compatible dates,
+                   numbers with the same unit; different numbers in the
+                   names, "304" / "308"), else by the SLM ("same entity?", from
+                   alignment or asked now): different -> {TYPE}_CONFLICT
+     statements    an original statement between two kept nodes left apart,
+                   in a changed sentence (one sentence names both ends and has
+                   a changed word), and its closest revised statement (either
+                   direction, cosine > --edge-ask-threshold 0.5): "can both be
+                   true?"; "no" -> EVENT_CONFLICT. Lower cosine: unrelated.
      removal       an old-only node not replaced, which the new section no
                    longer mentions, or a [^N] marker gone -> INFO_LOSS
      nothing       -> NO_CHANGE (PARAPHRASE)
@@ -50,7 +53,7 @@ from .graph import _dot, _unit
 from .minirag import TYPE_TO_LABEL, EntityGraph, canon_name
 from common.diff import split_sentences
 from .prompts import SAME_ENTITY_PROMPT, SAME_RELATION_PROMPT
-from .values import compatible, parse_value
+from .values import compatible, decide, parse_value
 
 _WORD = re.compile(r"\[\^\d+\]|\w+", flags=re.UNICODE)
 _MARKER = re.compile(r"\[\^\d+\]")
@@ -129,16 +132,25 @@ def merge_nodes(graphs: list[EntityGraph], threshold: float = C.NODE_MERGE_THRES
     return {k: find(k) for k in keys}
 
 
-def _numbers_compatible(a: str, b: str) -> bool:
-    """Two names may be the same entity as far as their numbers go: each number of
-    one equals a number of the other or is its shortened form ("47" / "1947", at
-    least two digits). "SƯ ĐOÀN 304" / "SƯ ĐOÀN 308" never are."""
-    na, nb = _NUMBER.findall(a), _NUMBER.findall(b)
+def _same_number(x: str, y: str) -> bool:
+    """Equal, or a year written short: two digits that end a four-digit number
+    ("47" / "1947"). "300" / "1300" and "10" / "110" are different numbers."""
+    if x == y:
+        return True
+    short, long_ = sorted((x, y), key=len)
+    return len(short) == 2 and len(long_) == 4 and long_.endswith(short)
 
-    def covered(xs, ys):
-        return all(any(x == y or (min(len(x), len(y)) >= 2 and (x.endswith(y) or y.endswith(x))) for y in ys)
-                   for x in xs)
-    return covered(na, nb) and covered(nb, na)
+
+def _numbers_differ(a: str, b: str) -> bool:
+    """Both names write numbers and some number of one has no equal in the other:
+    then they are different entities ("SƯ ĐOÀN 304" / "SƯ ĐOÀN 308"), decided by
+    code. A name without digits ("HAI THỬ THÁCH") does not differ from one with
+    digits ("2 THỬ THÁCH"): code cannot tell."""
+    na, nb = _NUMBER.findall(a), _NUMBER.findall(b)
+    if not na or not nb:
+        return False
+    return not (all(any(_same_number(x, y) for y in nb) for x in na)
+                and all(any(_same_number(x, y) for y in na) for x in nb))
 
 
 def _date_parts(value) -> list[int] | None:
@@ -204,7 +216,8 @@ class SectionDiff:
         # 1. merge nodes (inside and between the graphs), on normalized names
         self._mapping = merge_nodes([g_old, g_new], node_merge_threshold)
         self.n_fuzzy_merges = sum(1 for k, m in self._mapping.items() if k != m)
-        self.node_jobs, self.n_slm_node_merges = [], 0
+        self.node_jobs, self.n_slm_node_merges, self._node_answer = [], 0, {}
+        self.verify_jobs = []
         self._build()
 
     # ---- graph alignment: original-only / revised-only nodes the SLM says are the same ----
@@ -224,7 +237,7 @@ class SectionDiff:
         for a in old_only:
             cands = []
             for b in new_only:
-                if not _pair_type(self.eo[a]["type"], self.en[b]["type"])[0] or not _numbers_compatible(a, b):
+                if not _pair_type(self.eo[a]["type"], self.en[b]["type"])[0] or _numbers_differ(a, b):
                     continue
                 s = _dot(vec[self.eo[a]["name"]], vec[self.en[b]["name"]])
                 if s > self.node_ask_threshold:
@@ -238,6 +251,8 @@ class SectionDiff:
         for j, a in zip(self.node_jobs, answers):
             j["same"] = a
             j["unanswered"] = a is None
+            if a is not None:
+                self._node_answer[(j["old"], j["new"])] = a          # reused by verify_prompts
         extra, used_o, used_n = {}, set(), set()
         for j in sorted((j for j in self.node_jobs if j["same"]), key=lambda j: (-j["similarity"], j["old"], j["new"])):
             if j["old"] in used_o or j["new"] in used_n:
@@ -248,7 +263,8 @@ class SectionDiff:
         self.n_slm_node_merges = len(extra)
         if extra:
             self._mapping = {k: extra.get(m, m) for k, m in self._mapping.items()}
-            self._build()
+        if self.node_jobs:
+            self._build()                                     # merges, and the "no" answers reused by _decide
 
     def _build(self) -> None:
         g_old, g_new = self._raw
@@ -327,11 +343,40 @@ class SectionDiff:
                 continue
             used_t.add(t)
             used_u.add(u)
-            a, b = self.eo[t], self.en[u]
-            same = (compatible(a["value"], b["value"]) if a["value"] and b["value"] else False)
-            out.append({"old": t, "new": u, "type": typ, "same": same, "via": kpt, "relation": [rel, rel2],
-                        "relation_similarity": round(s, 3)})
+            same, by = self._decide(t, u, typ)
+            out.append({"old": t, "new": u, "type": typ, "same": same, "by": by, "via": kpt,
+                        "relation": [rel, rel2], "relation_similarity": round(s, 3)})
         return out
+
+    def _decide(self, t: str, u: str, typ) -> tuple[bool | None, str]:
+        """Do the old node t and the new node u (one in the other's place) say the
+        same? Decided by code when it can: the typed values ("value": dates, numbers
+        with the same unit), or different numbers in the names ("numbers"). Else the
+        SLM's "same entity?" answer: from graph alignment if it was asked there
+        ("slm_align"), otherwise asked by verify_prompts ("slm", None until then).
+        An untyped pair gives no label and is not asked."""
+        v = decide(self.eo[t]["value"], self.en[u]["value"])
+        if v is not None:
+            return v, "value"
+        if _numbers_differ(t, u):
+            return False, "numbers"
+        if typ not in TYPE_TO_LABEL:
+            return None, "untyped"
+        if (t, u) in self._node_answer:
+            return self._node_answer[(t, u)], "slm_align"
+        return None, "slm"
+
+    # ---- verification: a name put in another's place, not decided by code ----
+    def verify_prompts(self, title: str) -> list[str]:
+        """One "same entity?" question per substitution / pairing that code could not
+        decide; no answer, no label."""
+        self.verify_jobs = [s for s in self.substitutions if s["same"] is None and s["by"] == "slm"]
+        return [SAME_ENTITY_PROMPT.format(section=self.new_section, title=title, old=self.eo[s["old"]]["name"],
+                                          new=self.en[s["new"]]["name"]) for s in self.verify_jobs]
+
+    def set_verify_answers(self, answers: list) -> None:
+        for s, a in zip(self.verify_jobs, answers):
+            s["same"] = a                                     # None (no answer): no label
 
     # ---- pairing: replaced nodes with no kept node between them ----
     # When a changed sentence replaces both ends of a statement ("Sư đoàn 304 có
@@ -379,16 +424,18 @@ class SectionDiff:
                     continue
                 used_o.add(t)
                 used_n.add(u)
-                a, b = self.eo[t], self.en[u]
-                same = compatible(a["value"], b["value"]) if a["value"] and b["value"] else False
-                out.append({"old": t, "new": u, "type": key[1], "same": same, "via": None, "relation": None,
-                            "relation_similarity": None if sim is None else round(sim, 3), "rule": "pairing"})
+                same, by = self._decide(t, u, key[1])
+                out.append({"old": t, "new": u, "type": key[1], "same": same, "by": by, "via": None,
+                            "relation": None, "relation_similarity": None if sim is None else round(sim, 3),
+                            "rule": "pairing"})
         return out
 
     # ---- statements between two kept nodes ----
-    # cosine > edge_merge_threshold -> merged; edge_ask_threshold < cosine <=
-    # edge_merge_threshold -> one yes/no question (yes: merged); lower -> apart.
-    # Original and revised statements still apart at the end -> EVENT_CONFLICT.
+    # Same direction and relation cosine > edge_merge_threshold -> merged by code.
+    # Every original statement left apart and in a changed sentence: one yes/no
+    # question with the closest revised statement (either direction) whose cosine
+    # is > edge_ask_threshold ("can both be true?"). Only a "no" -> EVENT_CONFLICT;
+    # lower cosine: unrelated statements, no question, no label.
     def edge_prompts(self, title: str) -> list[str]:
         groups: dict[tuple, list] = {}
         for side, g in (("old", self.go), ("new", self.gn)):
@@ -413,8 +460,8 @@ class SectionDiff:
             for o in old_only:
                 best = None
                 for n in new_only:
-                    s = self._group_similarity(grp, o, n)
-                    if self.edge_ask_threshold < s <= self.edge_merge_threshold and (best is None or s > best[0]):
+                    s = self._group_similarity(grp, o, n, same_direction=False)
+                    if s > self.edge_ask_threshold and (best is None or s > best[0]):
                         best = (s, n)
                 if best is None:
                     continue
@@ -480,39 +527,32 @@ class SectionDiff:
         return s + (f' (text: "{sent}")' if sent else "")
 
     def _edge_touched(self, it: dict, side: str) -> bool:
-        """The statement is in a changed sentence: the name of one of its two ends is
-        in a hunk with changed words."""
+        """The statement is in a changed sentence: one sentence of a hunk on its side
+        names both of its ends and holds a changed word of that side."""
         ends = [(words(n), _date_parts(parse_value(n))) for n in it["names"]]
+        k = 0 if side == "old" else 1
         for i, h in enumerate(self.hunks):
-            if not (self.changed[i][0] | self.changed[i][1]):
+            if not self.changed[i][k]:
                 continue
-            hw = words(h[side])
-            if any(_mentioned(hw, ws, d) for ws, d in ends):
-                return True
+            for sent in split_sentences(h[side]):
+                sw = words(sent)
+                if self.changed[i][k] & set(sw) and all(_mentioned(sw, ws, d) for ws, d in ends):
+                    return True
         return False
 
     def set_edge_answers(self, answers: list) -> None:
-        """yes -> the two statements are merged; no -> they stay apart."""
+        """yes -> the two statements are merged; no -> they stay apart (EVENT_CONFLICT);
+        no answer -> no label."""
         for j, ans in zip(self.edge_jobs, answers):
-            j["same"] = True if ans is None else ans
+            j["same"] = ans
             j["unanswered"] = ans is None
             if j["same"]:
                 self._union(j["group"], j["old"], j["new"])
 
-    def _relation_conflicts(self) -> list[tuple]:
-        """(group, old root, new root) for original statements still apart from every revised one."""
-        out, self.n_multi_edges = [], 0
-        for grp in getattr(self, "_edge_groups", []):
-            if len(self._members(grp)) > 1:
-                self.n_multi_edges += 1
-            old_only, new_only = self._apart(grp)
-            if not old_only or not new_only:
-                continue
-            for o in old_only:
-                n = max(new_only, key=lambda r: self._group_similarity(grp, o, r, same_direction=False))
-                if self._group_touched(grp, o, "old") or self._group_touched(grp, n, "new"):
-                    out.append((grp, o, n))
-        return out
+    def _relation_conflicts(self) -> list[dict]:
+        """The asked statement pairs the SLM said cannot both be true."""
+        self.n_multi_edges = sum(1 for grp in getattr(self, "_edge_groups", []) if len(self._members(grp)) > 1)
+        return [j for j in self.edge_jobs if j["same"] is False]
 
     # ---- labels ----
     def findings(self) -> list[dict]:
@@ -520,9 +560,11 @@ class SectionDiff:
         for s in self.substitutions:
             if s["same"]:
                 continue
+            if s["same"] is None and s["by"] != "untyped":
+                continue                                      # not decided (no SLM answer): no label
             label = f"{TYPE_TO_LABEL[s['type']]}_CONFLICT" if s["type"] in TYPE_TO_LABEL else None
             rule = s.get("rule", "substitution") if label else "substitution_untyped"
-            out.append({"rule": rule, "label": label,
+            out.append({"rule": rule, "label": label, "decided_by": s["by"],
                         "old": self.eo[s["old"]]["name"], "new": self.en[s["new"]]["name"], "type": s["type"],
                         "via": self.eo[s["via"]]["name"] if s["via"] else None, "relation": s["relation"]})
         replaced = {s["old"] for s in self.substitutions}
@@ -540,12 +582,22 @@ class SectionDiff:
             for m in dict.fromkeys(_MARKER.findall(h["old"])):
                 if m not in self.new_text:
                     out.append({"rule": "citation", "label": "INFO_LOSS", "old": m, "new": None, "type": None})
-        asked = {(id(j["group"]), j["old"], j["new"]): j for j in self.edge_jobs}
-        for grp, o, n in self._relation_conflicts():
-            j = asked.get((id(grp), o, n))
-            out.append({"rule": "relation_slm" if j else "relation", "label": "EVENT_CONFLICT",
+        for j in self._relation_conflicts():
+            grp, o, n = j["group"], j["old"], j["new"]
+            out.append({"rule": "relation_slm", "label": "EVENT_CONFLICT", "decided_by": "slm",
                         "old": self._statement(grp["items"][o]), "new": self._statement(grp["items"][n]),
-                        "type": "event", "similarity": round(self._group_similarity(grp, o, n, False), 3)})
+                        "type": "event", "similarity": j["similarity"]})
+        return out
+
+    def unexplained_numbers(self) -> dict:
+        """Diagnostics of the extraction: changed numbers of the hunks that no node of
+        that side writes (a fact the SLM did not extract, or a date it wrote without
+        the year). Not a label."""
+        out = {}
+        for side, nodes in (("old", self.eo), ("new", self.en)):
+            k = 0 if side == "old" else 1
+            have = set().union(*(_hit_words(e["words"], e["date"]) for e in nodes.values())) if nodes else set()
+            out[side] = sorted({w for c in self.changed for w in c[k] if w.isdigit() and w not in have})
         return out
 
     def stats(self) -> dict:
@@ -554,8 +606,14 @@ class SectionDiff:
                 "slm_node_merges": self.n_slm_node_merges, "substitutions": sum(1 for x in self.substitutions if x.get("rule") != "pairing"),
                 "pairings": sum(1 for x in self.substitutions if x.get("rule") == "pairing"),
                 "substitutions_same_value": sum(bool(s["same"]) for s in self.substitutions),
+                "decided_by_value": sum(s["by"] == "value" for s in self.substitutions),
+                "decided_by_numbers": sum(s["by"] == "numbers" for s in self.substitutions),
+                "slm_verify_checks": len(self.verify_jobs),
                 "multi_edge_pairs": self.n_multi_edges, "slm_edge_checks": len(self.edge_jobs),
-                "unanswered": sum(bool(j.get("unanswered")) for j in self.edge_jobs)}
+                "unanswered": sum(bool(j.get("unanswered")) for j in self.edge_jobs)
+                + sum(1 for j in self.node_jobs if j.get("unanswered"))
+                + sum(1 for s in self.verify_jobs if s["same"] is None),
+                "sections_with_unexplained_numbers": int(any(self.unexplained_numbers().values()))}
 
 
 def section_labels(findings: list[dict]) -> list[str]:

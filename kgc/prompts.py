@@ -133,7 +133,7 @@ SAME_RELATION_PROMPT = """Two revisions of the section "{section}" of the Wikipe
 ORIGINAL: {old}
 REVISED: {new}
 
-Do the two statements mean the same (the revised one does not contradict the original)? Answer only yes or no."""
+Can both statements be true together (the revised one rewords the original or adds detail, it does not contradict it)? Answer only yes or no."""
 
 
 # ---- --label kg, --edit-scope joint (default): one call extracts both sides of an edit ----
