@@ -38,6 +38,7 @@ sys.path.insert(0, str(CDC_DIR))
 
 from common.data import load_annotations  # noqa: E402
 from common.diff import hunks, render_hunks  # noqa: E402
+from common import config as SHARED  # noqa: E402
 from common.evaluate import evaluate, gold_units, print_standard_report  # noqa: E402
 from common.labels import render_definitions  # noqa: E402
 from common.llm import (ChatLLM, Embedder, embedding_configured, llm_configured, load_env,  # noqa: E402
@@ -98,8 +99,9 @@ def main():
     ap.add_argument("--env", type=Path, default=CDC_DIR / ".env")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--limit-docs", type=int, default=None)
-    ap.add_argument("--single-label", action="store_true",
-                    help="keep one label per section (the first in the model's answer); outputs in <model>/single_label/")
+    ap.add_argument("--multi-label", action="store_true", default=SHARED.MULTI_LABEL,
+                    help="every label per section (WikiSTAR's original setting); default (common/config.py MULTI_LABEL=False): one label per section, as the HKGC gold has: the first in the model's answer; --multi-label outputs go to "
+                         "<model>/multi_label/")
     ap.add_argument("--title-threshold", type=float, default=0.8, help="WikiSTAR linker")
     ap.add_argument("--content-threshold", type=float, default=0.99, help="WikiSTAR linker")
     ap.add_argument("--lookback", type=int, default=1000, help="WikiSTAR linker")
@@ -109,6 +111,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--eval-only", type=Path, metavar="METRICS_JSON")
     args = ap.parse_args()
+    args.single_label = not args.multi_label
 
     if args.eval_only:
         print_report(json.loads(args.eval_only.read_text(encoding="utf-8")))
@@ -158,7 +161,7 @@ def main():
                 print(f"[llm] {n}/{len(jobs)}")
 
     pred_by_section, n_parse_fail, n_request_fail = {}, 0, 0
-    run_dir = out_dir / "single_label" if args.single_label else out_dir   # the LLM cache stays in out_dir
+    run_dir = out_dir if args.single_label else out_dir / "multi_label"   # the LLM cache stays in out_dir
     run_dir.mkdir(parents=True, exist_ok=True)
     with (run_dir / "predictions.jsonl").open("w", encoding="utf-8") as f:
         for u in units:
@@ -176,7 +179,7 @@ def main():
                     if ordered is None:
                         n_parse_fail += 1
                         ordered = [NO_CHANGE]
-                    labs = set(ordered[:1] if args.single_label else ordered)   # --single-label: the first
+                    labs = set(ordered[:1] if args.single_label else ordered)   # single label (default): the first
             pred_by_section[u["key"]] = labs
             d, v, sec = u["key"]
             f.write(json.dumps({"doc_key": d, "version": v, "section": sec, "match_type": u["match_type"],

@@ -91,6 +91,7 @@ TAXONOMY_DIR = BASELINE_DIR / "taxonomy"
 
 sys.path.insert(0, str(BASELINE_DIR))
 sys.path.insert(0, str(CDC_DIR))
+from common import config as SHARED  # noqa: E402
 from common.evaluate import evaluate, gold_units, print_standard_report  # noqa: E402
 from common.llm import (ChatLLM, Embedder, embedding_configured, llm_configured,  # noqa: E402
                         load_env, print_llm_usage)
@@ -149,7 +150,7 @@ def parse_response(response: str, taxonomy: dict, lenient: bool):
 def answer_order(response: str, labels: list[int], taxonomy: dict) -> list[int]:
     """WikiSTAR's parser returns the labels sorted by number; this restores the
     order in which the model wrote them (first mention of the label number as a
-    JSON key, or of its category name), for --single-label. Labels not found keep
+    JSON key, or of its category name), for the single-label default. Labels not found keep
     their parser order at the end."""
     def pos(n):
         hits = [m.start() for m in re.finditer(rf'"\s*{n}\s*"\s*:', response)]
@@ -185,7 +186,7 @@ def print_report(report: dict) -> None:
           f"docs={run.get('docs')}  sections_sent={run.get('sections_sent')}")
     print(f"match_types={run.get('match_types')}  parse_failures={run.get('parse_failures')}  "
           f"request_failures={run.get('request_failures')}  lenient_parse={run.get('lenient_parse')}  "
-          f"single_label={run.get('single_label', False)}")
+          f"single_label={run.get('single_label', False)}")   # older runs without the field: multi-label
     print_standard_report(report)
     print_llm_usage(report.get("llm_usage"))
 
@@ -198,10 +199,10 @@ def main():
     ap.add_argument("--data", type=Path, default=CDC_DIR / "dataset" / "data")
     ap.add_argument("--versions", nargs="+", default=["v1", "v2", "v3"])
     ap.add_argument("--out", type=Path, default=CDC_DIR / "result" / "wikistar")
-    ap.add_argument("--single-label", action="store_true",
-                    help="keep one label per section (the first the model wrote; WikiSTAR's parser sorts "
-                         "labels by number, so the order is read back from the response); prompts unchanged, "
-                         "outputs in <model>/single_label/")
+    ap.add_argument("--multi-label", action="store_true", default=SHARED.MULTI_LABEL,
+                    help="every label per section (WikiSTAR's original setting); default (common/config.py MULTI_LABEL=False): one label per section, as the HKGC gold has: the first the model wrote (WikiSTAR's parser sorts labels by number, so "
+                         "the order is read back from the response). Prompts unchanged either way; --multi-label "
+                         "outputs go to <model>/multi_label/")
     ap.add_argument("--env", type=Path, default=CDC_DIR / ".env")
     ap.add_argument("--workers", type=int, default=4, help="parallel LLM requests")
     ap.add_argument("--limit-docs", type=int, default=None)
@@ -217,6 +218,7 @@ def main():
     ap.add_argument("--eval-only", type=Path, metavar="METRICS_JSON",
                     help="print the report of a finished run (its metrics.json) and exit")
     args = ap.parse_args()
+    args.single_label = not args.multi_label
 
     if args.eval_only:
         print_report(json.loads(args.eval_only.read_text(encoding="utf-8")))
@@ -314,12 +316,12 @@ def main():
         # Label 11 must be used alone per the template; if mixed, the other labels win.
         if len(ordered) > 1:
             ordered = [x for x in ordered if x != NO_CHANGE]
-        if args.single_label:          # one label per section: the first one the model gave
+        if args.single_label:          # one label per section (default): the first one the model gave
             ordered = ordered[:1]
         names = set(ordered)
         pred_by_unit[(r["doc_key"], r["version"], r["Section"])] = names
 
-    run_dir = out_dir / "single_label" if args.single_label else out_dir   # the LLM cache stays in out_dir
+    run_dir = out_dir if args.single_label else out_dir / "multi_label"   # the LLM cache stays in out_dir
     run_dir.mkdir(parents=True, exist_ok=True)
     with (run_dir / "predictions.jsonl").open("w", encoding="utf-8") as f:
         for r in all_rows:

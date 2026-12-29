@@ -1,7 +1,8 @@
 """
 KGC: conflict detection between two revisions (v0, vk) with a knowledge graph.
 Same input and output as the WikiSTAR baseline (v0 and vk in, HKGC labels per
-paragraph out, multi-label like WikiSTAR), scored by the same evaluator.
+paragraph out), scored by the same evaluator. One label per section by default,
+as the HKGC gold has (common/config.py MULTI_LABEL; --multi-label: every label).
 
 --label kg (default): the (small) LM extracts and answers yes/no questions;
 every label comes from the diff of two small graphs.
@@ -54,7 +55,8 @@ LLM requests and tokens are counted by common/llm.py (embedding requests are not
 Usage
   python CDC/kgc/run.py --dry-run           # request estimate, no API
   python CDC/kgc/run.py --limit-docs 2      # quick check
-  python CDC/kgc/run.py                     # all 65 articles, v1 v2 v3
+  python CDC/kgc/run.py                     # all 65 articles, v1 v2 v3 (one label per section)
+  python CDC/kgc/run.py --multi-label       # every label (WikiSTAR's original setting), in <run>_multi/
   python CDC/kgc/run.py --no-infobox        # ablation: edit graphs without the infobox
   python CDC/kgc/run.py --edit-scope section  # ablation: two calls per edit, whole sections (earlier design)
   python CDC/kgc/run.py --edit-scope hunks    # ablation: two calls per edit, changed sentences only
@@ -83,6 +85,7 @@ CDC_DIR = KGC_DIR.parent
 sys.path.insert(0, str(CDC_DIR))
 
 from common.diff import hunks, render_hunks, split_sentences  # noqa: E402
+from common import config as SHARED  # noqa: E402
 from common.evaluate import evaluate, gold_units  # noqa: E402
 from common.llm import ChatLLM, Embedder, embedding_configured, llm_configured, load_env  # noqa: E402
 from common.data import load_annotations, v0_units  # noqa: E402
@@ -175,7 +178,7 @@ def run_llm(args, annotations, doc_keys, titles, out_dir):
         return
 
     llm = ChatLLM(out_dir / "llm_cache.jsonl")       # one cache per model, shared by every configuration
-    run_dir = out_dir / f"{args.label}_{args.context}"
+    run_dir = out_dir / f"{args.label}_{args.context}{'' if args.single_label else '_multi'}"
     run_dir.mkdir(parents=True, exist_ok=True)
     n_request_fail = n_extract_fail = 0
 
@@ -280,6 +283,8 @@ def run_llm(args, annotations, doc_keys, titles, out_dir):
                                         if c.get("verdict") == "conflict" and c.get("type")))
             if not ranked and any(c.get("verdict") == "removed" for c in cands):
                 ranked = ["INFO_LOSS"]
+            if args.single_label:
+                ranked = ranked[:1]                           # the top-ranked one
             labs = set(ranked) or {NO_CHANGE}
             pred_by_section[u["key"]] = labs
             rec = {"key": u["key"], "pred": ranked or [NO_CHANGE], "match_type": u["match_type"],
@@ -314,6 +319,7 @@ def run_llm(args, annotations, doc_keys, titles, out_dir):
         "llm_model": os.environ.get("LLM_MODEL_NAME"),
         "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME") if embedder else None,
         "versions": args.versions, "docs": len(doc_keys), "context": args.context, "label": args.label,
+        "single_label": args.single_label,
         "config": args.config_file,
         "changed_sections": len(units), "match_types": match_types, "context_requests": len(ctx_jobs),
         "pair_requests": len(pair_jobs), "verify_requests": len(verify_jobs),
@@ -455,7 +461,8 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     llm = ChatLLM(out_dir / "llm_cache.jsonl")       # one cache per model, shared by every configuration
     run_dir = out_dir / ("kg" + ("" if not args.no_infobox else "_noinfobox")
                          + {"section": "", "hunks": "_hunks", "joint": "_joint", "split": "_split"}[args.edit_scope]
-                         + ("" if args.extract == "facts" else "_records"))
+                         + ("" if args.extract == "facts" else "_records")
+                         + ("" if args.single_label else "_multi"))
     run_dir.mkdir(parents=True, exist_ok=True)
     keys = list(prompts)
     params = {"max_tokens": args.max_tokens} if args.max_tokens else {}
@@ -546,7 +553,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
             d, v, sec = u["key"]
             sd = diffs.get(u["key"])
             findings = sd.findings() if sd else []
-            ranked = section_labels(findings)
+            ranked = section_labels(findings, single=args.single_label)
             pred_by_section[u["key"]] = set(ranked) or {NO_CHANGE}
             rec = {"key": u["key"], "pred": ranked or [NO_CHANGE], "match_type": u["match_type"],
                    "hunks": u["hunks"], "graph": sd.stats() if sd else None, "findings": findings}
@@ -572,6 +579,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         "llm_model": os.environ.get("LLM_MODEL_NAME"),
         "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME") if embedder else None,
         "versions": args.versions, "docs": len(doc_keys), "label": "kg", "extract": args.extract,
+        "single_label": args.single_label,
         "infobox": not args.no_infobox, "changed_sections": len(units), "match_types": match_types,
         "edit_requests": len(prompts), "empty_extractions": n_empty, "request_failures": n_request_fail,
         "answers_at_max_tokens": n_capped, "salvaged_answers": n_salvaged, "check_failures": n_check_fail,
@@ -625,6 +633,9 @@ def main():
     ap.add_argument("--limit-docs", type=int, default=None)
     ap.add_argument("--context", choices=["full", "tables", "none"], default=cfg["CONTEXT"],
                     help="--label llm: the article's KG from every unit of v0, from its tables / infobox only, or none")
+    ap.add_argument("--multi-label", action="store_true", default=SHARED.MULTI_LABEL,
+                    help="every label per section (WikiSTAR's original setting); default (common/config.py MULTI_LABEL=False): one label per section, as the HKGC gold has (KGC: the label most findings give, ties: the earliest hunk); "
+                         "--multi-label outputs go to <run>_multi/")
     ap.add_argument("--label", choices=["kg", "llm"], default="kg",
                     help="kg: MiniRAG-style extraction, labels from a graph diff, no LLM classification; "
                          "llm: fact pairs + LLM verification of every candidate (ablation)")
@@ -673,6 +684,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--eval-only", type=Path, metavar="METRICS_JSON")
     args = ap.parse_args()
+    args.single_label = not args.multi_label
     args.config_file = cfg_name
 
     if args.eval_only:

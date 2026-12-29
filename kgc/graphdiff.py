@@ -576,22 +576,32 @@ class SectionDiff:
             rule = s.get("rule", "substitution") if label else "substitution_untyped"
             out.append({"rule": rule, "label": label, "decided_by": s["by"],
                         "old": self.eo[s["old"]]["name"], "new": self.en[s["new"]]["name"], "type": s["type"],
-                        "via": self.eo[s["via"]]["name"] if s["via"] else None, "relation": s["relation"]})
+                        "via": self.eo[s["via"]]["name"] if s["via"] else None, "relation": s["relation"],
+                        "hunk": _first(self._node_hunks(self.eo[s["old"]], "old")
+                                       | self._node_hunks(self.en[s["new"]], "new"))})
         for j in self.removal_jobs:
             if j["still"] is False:
                 e = self.eo[j["old"]]
                 out.append({"rule": "removal", "label": "INFO_LOSS", "decided_by": "slm", "old": e["name"],
-                            "new": None, "type": e["type"]})
-        for h in self.hunks:
+                            "new": None, "type": e["type"], "hunk": _first(j["hunks"])})
+        for i, h in enumerate(self.hunks):
             for m in dict.fromkeys(_MARKER.findall(h["old"])):
                 if m not in self.new_text:
-                    out.append({"rule": "citation", "label": "INFO_LOSS", "old": m, "new": None, "type": None})
+                    out.append({"rule": "citation", "label": "INFO_LOSS", "old": m, "new": None, "type": None,
+                                "hunk": i})
         for j in self._relation_conflicts():
             grp, o, n = j["group"], j["old"], j["new"]
             out.append({"rule": "relation_slm", "label": "EVENT_CONFLICT", "decided_by": "slm",
                         "old": self._statement(grp["items"][o]), "new": self._statement(grp["items"][n]),
-                        "type": "event", "similarity": j["similarity"]})
+                        "type": "event", "similarity": j["similarity"],
+                        "hunk": _first(self._group_hunks(grp, o, "old") | self._group_hunks(grp, n, "new"))})
         return out
+
+    def _group_hunks(self, grp: dict, root: int, side: str) -> set:
+        """The changed hunks the merged statements of ``root`` were extracted from."""
+        k = 0 if side == "old" else 1
+        return {i for m in self._members(grp)[root] for i in (grp["items"][m].get("origins") or ())
+                if i < len(self.hunks) and self.changed[i][k]}
 
     def unexplained_numbers(self) -> dict:
         """Diagnostics of the extraction: changed numbers of the hunks that no node of
@@ -622,5 +632,22 @@ class SectionDiff:
                 "sections_with_unexplained_numbers": int(any(self.unexplained_numbers().values()))}
 
 
-def section_labels(findings: list[dict]) -> list[str]:
-    return list(dict.fromkeys(f["label"] for f in findings if f["label"]))
+def _first(hunks) -> int | None:
+    return min(hunks) if hunks else None
+
+
+def section_labels(findings: list[dict], single: bool = False) -> list[str]:
+    """The labels of a section, in the order of the findings. ``single`` (the
+    default of every method, common/config.py MULTI_LABEL): only one, the label
+    the most findings give; on a tie the one found in the earliest hunk (the
+    first in the text), then the first found. No rule or label is preferred."""
+    labels = list(dict.fromkeys(f["label"] for f in findings if f["label"]))
+    if not single or len(labels) <= 1:
+        return labels
+    inf = float("inf")
+
+    def key(lab):
+        fs = [f for f in findings if f["label"] == lab]
+        first = min((f["hunk"] for f in fs if f.get("hunk") is not None), default=inf)
+        return (-len(fs), first, labels.index(lab))
+    return [min(labels, key=key)]

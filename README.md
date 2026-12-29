@@ -69,6 +69,17 @@ EMBEDDING_API_KEY=sk-...
 
 Giá trị này nằm trong khoá cache, nên câu trả lời tạo với cài đặt khác không bị dùng lại. Nó được ghi vào `metrics.json` (`llm_usage.thinking`) và in ở dòng `--- LLM usage ---`.
 
+**Mặc định một nhãn mỗi section** cho mọi phương pháp (`MULTI_LABEL = False` trong `common/config.py`), để đúng với gold của HKGC: cả 538 section có thay đổi đều chứa đúng 1 đoạn bị sửa, và mỗi đoạn có đúng 1 `error_type`, nên gold của mỗi cặp section luôn chỉ có 1 nhãn. Đoán nhiều nhãn chỉ có thể làm tăng false positive. Mỗi phương pháp chọn nhãn của mình như sau, **prompt không đổi**:
+
+| Phương pháp | Nhãn được giữ |
+|---|---|
+| WikiSTAR | nhãn đầu tiên model viết (parser của WikiSTAR sắp xếp nhãn theo số, nên thứ tự được đọc lại từ câu trả lời) |
+| diff_llm | nhãn đầu tiên trong danh sách `labels` của câu trả lời |
+| KGC (`--label kg`) | nhãn được nhiều phát hiện cho nhất; hòa thì lấy nhãn ở hunk sớm nhất trong văn bản, rồi phát hiện đầu tiên. Không ưu tiên luật hay nhãn nào |
+| KGC (`--label llm`) | nhãn xếp hạng cao nhất |
+
+`--multi-label` (cả ba phương pháp) giữ mọi nhãn, đúng như cài đặt gốc của WikiSTAR (prompt của nó cho chọn "one or more tags"). Kết quả ghi riêng: `<model>/multi_label/` cho WikiSTAR và diff_llm, thư mục chạy có hậu tố `_multi` cho KGC. Cache LLM dùng chung nên chạy chế độ kia không tốn request. `metrics.json` ghi `run.single_label`.
+
 ## Baseline WikiSTAR
 
 Chạy pipeline WikiSTAR (fetch → linking → prompt → LLM) trên từng cặp `(v0, vk)`, mặc định `vk ∈ {v1, v2, v3}`. Prompt, parser và logic giữ nguyên WikiSTAR; nhãn dùng của HKGC. Riêng bước ghép section mặc định dùng linker cải tiến chung cho mọi phương pháp (`--linker wikistar` để dùng linker gốc). Chi tiết những gì giữ nguyên và những gì phải đổi nằm ở docstring đầu file `baseline/wikistar/run.py`.
@@ -96,7 +107,7 @@ Các tuỳ chọn hay dùng:
 | `--workers` | `4` | số request LLM song song |
 | `--limit-docs N` | — | chỉ chạy N bài đầu |
 | `--dry-run` | tắt | dựng prompt, ghi `prompts.jsonl`, không gọi LLM |
-| `--single-label` | tắt | mỗi section chỉ giữ nhãn đầu tiên trong câu trả lời của model (prompt không đổi); kết quả ghi vào `<model>/single_label/` |
+| `--multi-label` | tắt | giữ mọi nhãn model trả về (cài đặt gốc của WikiSTAR); mặc định chỉ giữ nhãn đầu tiên model viết, prompt không đổi. Kết quả ghi vào `<model>/multi_label/` |
 | `--lenient-parse` | tắt | parse lại theo khối `{...}` cuối nếu parser WikiSTAR thất bại (**lệch khỏi WikiSTAR**, chỉ dùng để so sánh) |
 | `--title-threshold` / `--content-threshold` / `--lookback` | `0.8` / `0.99` / `1000` | ngưỡng linking của WikiSTAR |
 | `--linker` | `strict` | `strict`: linker cải tiến, dùng chung cho mọi phương pháp; `wikistar`: `FlexibleRevisionLinker` đúng như WikiSTAR (xem *Ghép section*) |
@@ -179,7 +190,7 @@ Cho mỗi section có thay đổi của mỗi cặp `(v0, vk)`:
 python CDC/baseline/diff_llm/run.py --dry-run
 python CDC/baseline/diff_llm/run.py --limit-docs 2
 python CDC/baseline/diff_llm/run.py
-python CDC/baseline/diff_llm/run.py --single-label   # một nhãn mỗi section, ghi vào <model>/single_label/
+python CDC/baseline/diff_llm/run.py --multi-label    # mọi nhãn, ghi vào <model>/multi_label/ (mặc định: một nhãn)
 python CDC/baseline/diff_llm/run.py --eval-only CDC/result/diff_llm/<model>/metrics.json
 ```
 
@@ -235,6 +246,8 @@ Mục tiêu là chạy được với **SLM**. WikiSTAR đưa nguyên section c�
    | node cũ không bị thay, SLM nói bản mới "không còn nêu"; hoặc mất dấu `[^N]` | `INFO_LOSS` |
    | không có gì ở trên | `NO_CHANGE` → `PARAPHRASE` |
 
+   Mặc định section chỉ giữ một nhãn: nhãn được nhiều phát hiện cho nhất, hòa thì lấy nhãn ở hunk sớm nhất (`section_labels`, xem *Mặc định một nhãn mỗi section*). `--multi-label` giữ mọi nhãn.
+
    Câu hỏi có/không gửi cho SLM sau bước trích: "cùng thực thể?" (gióng node, rồi các cặp thay thế code chưa quyết), "hai câu có thể cùng đúng?" và "bản mới còn nêu ý này không?". Mỗi câu hỏi chỉ kèm câu bị sửa của hai bên, không kèm cả section. Câu trả lời không có "yes"/"no" được đếm (`unanswered`) và không ra nhãn.
 
    **Chẩn đoán trích xuất** (không phải nhãn): mỗi section có con số bị sửa trong hunk mà không node nào của bên đó viết ra (SLM không trích fact đó, hoặc viết ngày thiếu năm) được đếm ở dòng `extraction gaps`, chi tiết qua `SectionDiff.unexplained_numbers()`.
@@ -253,7 +266,8 @@ Tri thức về nhãn chỉ gồm ánh xạ của taxonomy. Không có luật ri
 ```bash
 python CDC/kgc/run.py --dry-run                  # đếm request trích xuất, không gọi API
 python CDC/kgc/run.py --limit-docs 2             # chạy thử
-python CDC/kgc/run.py                            # 65 bài, v1 v2 v3
+python CDC/kgc/run.py                            # 65 bài, v1 v2 v3 (một nhãn mỗi section)
+python CDC/kgc/run.py --multi-label              # mọi nhãn, ghi vào kg_split_multi/
 python CDC/kgc/run.py --no-infobox               # ablation: không infobox
 python CDC/kgc/run.py --edit-scope joint         # ablation: 1 request thấy cả hai bên (rủi ro rò rỉ)
 python CDC/kgc/run.py --edit-scope section       # ablation: trích riêng từng bên, cả section (thiết kế trước)
