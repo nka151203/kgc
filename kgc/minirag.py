@@ -141,8 +141,8 @@ def parse_records(response: str) -> tuple[list[dict], list[dict]]:
 # graph (MiniRAG merge rules; name-only merging)
 # --------------------------------------------------------------------------- #
 def _new_edge() -> dict:
-    """items: every statement on the edge as (source node, relation, evidence)."""
-    return {"description": set(), "keywords": set(), "evidence": set(), "sections": set(), "items": set()}
+    """items: every statement on the edge as (source node, relation)."""
+    return {"description": set(), "keywords": set(), "sections": set(), "items": set()}
 
 
 class EntityGraph:
@@ -193,11 +193,9 @@ class EntityGraph:
             e = self.edges.setdefault(tuple(sorted((a, b))), _new_edge())
             if r["description"]:
                 e["description"].add(r["description"])
-                e["items"].add((a, r["description"], r.get("evidence") or ""))
+                e["items"].add((a, r["description"]))
             if r["keywords"]:
                 e["keywords"].add(r["keywords"])
-            if r.get("evidence"):
-                e["evidence"].add(r["evidence"])
             e["sections"].add(section)
 
     def remap(self, mapping: dict) -> "EntityGraph":
@@ -216,9 +214,9 @@ class EntityGraph:
             if ma == mb:
                 continue
             m = g.edges.setdefault(tuple(sorted((ma, mb))), _new_edge())
-            for f in ("description", "keywords", "evidence", "sections"):
+            for f in ("description", "keywords", "sections"):
                 m[f] |= e[f]
-            m["items"] |= {(mapping.get(src, src), rel, ev) for src, rel, ev in e["items"]}
+            m["items"] |= {(mapping.get(src, src), rel) for src, rel in e["items"]}
         return g
 
     def node_type(self, node: str | None) -> str | None:

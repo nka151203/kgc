@@ -10,13 +10,16 @@ every label comes from the diff of two small graphs.
   2. diff     : sentence diff of the two sections (common/diff.py); no hunk ->
                 NO_CHANGE
   3. graphs   : only the changed sentences of the two sections the diff
-                touches. --edit-scope joint (default, kgc/joint.py): one call
-                per changed section gets the ORIGINAL and the REVISED changed
-                sentences together (+ --context-sentences 1 unchanged sentence
-                around each change, no facts from it; at most --chunk-tokens
-                1200 tokens of text per call) and lists the facts of each side
-                with the same names for the same things -> G_old, G_new.
-                Ablations, two independent calls per edit: --edit-scope section
+                touches. --edit-scope split (default, kgc/joint.py): the changes
+                are grouped (at most --chunk-tokens 1200 tokens of old + new
+                text per group) and each side of a group gets its own call: its
+                changed sentences, --context-sentences 1 unchanged sentence of
+                its own side around each change (no facts from it) and its own
+                revision's infobox. A call never sees the other revision, so
+                nothing leaks between them -> G_old, G_new.
+                --edit-scope joint (ablation): one call sees both sides and
+                names things identically on both (risk: the other side leaks
+                into the facts). Other ablations, two calls per edit: --edit-scope section
                 (whole old / new section, the earlier design) or hunks (changed
                 sentences only), MiniRAG token chunking (kgc/chunking.py:
                 --chunk-tokens 1200, --chunk-overlap 100), --extract facts
@@ -54,10 +57,10 @@ Usage
   python CDC/kgc/run.py --edit-scope section --extract records   # ablation: MiniRAG records
   python CDC/kgc/run.py --label llm         # ablation: the LLM classifies
   python CDC/kgc/run.py --config my_config.py   # hyperparameters from a copy of kgc/config.py
-  python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg_joint/metrics.json
+  python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg_split/metrics.json
 
 The LLM cache is CDC/result/kgc/<model>/llm_cache.jsonl (shared by every
-configuration); outputs go to CDC/result/kgc/<model>/kg[_noinfobox][_joint|_hunks][_records]/
+configuration); outputs go to CDC/result/kgc/<model>/kg[_noinfobox][_split|_joint|_hunks][_records]/
 (--label kg) or <model>/llm_<context>/ (--label llm).
 """
 from __future__ import annotations
@@ -338,9 +341,9 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     from kgc.graphdiff import SectionDiff, parse_yes_no, section_labels
     from kgc.minirag import EntityGraph
     joint = args.edit_scope == "joint"
-    if joint:
+    if args.edit_scope in ("joint", "split"):
         if args.extract != "facts":
-            sys.exit("--edit-scope joint extracts facts only (--extract facts)")
+            sys.exit(f"--edit-scope {args.edit_scope} extracts facts only (--extract facts)")
         from kgc import joint as J
     if args.extract == "facts":
         from kgc.facts import build_prompt, parse_response
@@ -386,8 +389,20 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
             prompts.setdefault(p, None)
     for u in [] if joint else with_hunks:
         d, v, _ = u["key"]
+        if args.edit_scope == "split":
+            # the same groups of changes as joint, but one call per side: each sees its own revision only
+            groups = J.group_changes(J.changes(u["old"], u["new"], args.context_sentences), args.chunk_tokens,
+                                     args.chunk_overlap)
         for side, rev in (("old", "v0"), ("new", v)):
             sec = u["old_section"] if side == "old" else u["section"]
+            if args.edit_scope == "split":
+                context = infobox_context(d, rev, sec)
+                ps = [p for p in (J.build_side_prompt(titles[d], sec, g, side, context or None) for g in groups) if p]
+                n_with_infobox += bool(context and ps)
+                u[f"{side}_parts"] = [(sec, ps)] if ps else []
+                for p in ps:
+                    prompts.setdefault(p, None)
+                continue
             if args.edit_scope == "section":
                 text = u[side] or ""
             else:                                # ablation: only the changed sentences
@@ -407,6 +422,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     else:
         n_rows = sum(len(ps) for u in with_hunks for side in ("old", "new") for _, ps in u[f"{side}_parts"])
         scope = (f"edit graphs from the {'section' if args.edit_scope == 'section' else 'changed sentences'}"
+                 f"{f', one call per side, {args.context_sentences} context sentence(s) of its own side' if args.edit_scope == 'split' else ''}"
                  f"{' with the infobox as context' if not args.no_infobox else ''} ({n_with_infobox} section sides "
                  f"with an infobox), {args.chunk_tokens}-token chunks (overlap {args.chunk_overlap})")
     print(f"[prep] {len(units)} changed sections (match types {match_types}), {len(with_hunks)} with hunks; "
@@ -430,7 +446,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
 
     llm = ChatLLM(out_dir / "llm_cache.jsonl")       # one cache per model, shared by every configuration
     run_dir = out_dir / ("kg" + ("" if not args.no_infobox else "_noinfobox")
-                         + {"section": "", "hunks": "_hunks", "joint": "_joint"}[args.edit_scope]
+                         + {"section": "", "hunks": "_hunks", "joint": "_joint", "split": "_split"}[args.edit_scope]
                          + ("" if args.extract == "facts" else "_records"))
     run_dir.mkdir(parents=True, exist_ok=True)
     keys = list(prompts)
@@ -470,7 +486,8 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
                         g.add(*prompts[p], section=title)
             graphs.append(g)
         diffs[u["key"]] = SectionDiff(*graphs, u["old_section"], u["section"], u["hunks"], u["new"], kg_embed,
-                                      args.node_merge_threshold, args.edge_merge_threshold, args.edge_ask_threshold)
+                                      args.node_merge_threshold, args.edge_merge_threshold, args.edge_ask_threshold,
+                                      args.node_ask_threshold, args.node_ask_top_k)
 
     # ---- 4. yes/no questions to the SLM: statements left apart between two kept nodes ----
     check_params = {"max_tokens": args.check_max_tokens} if args.check_max_tokens else {}
@@ -489,6 +506,10 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         return answers
 
     titles_of = {u["key"]: titles[u["key"][0]] for u in with_hunks}
+    # graph alignment first: original-only / revised-only nodes with close names -> "same entity?"
+    node_answers = ask({k: sd.node_prompts(titles_of[k]) for k, sd in diffs.items()}, "same-entity")
+    for k, sd in diffs.items():
+        sd.set_node_answers(node_answers[k])
     answers = ask({k: sd.edge_prompts(titles_of[k]) for k, sd in diffs.items()}, "same-relation")
     for k, sd in diffs.items():
         sd.set_edge_answers(answers[k])
@@ -533,7 +554,8 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         "config": args.config_file,
         "params": {k: getattr(args, k) for k in ("extract", "max_tokens", "no_infobox", "edit_scope",
                                                  "context_sentences", "chunk_tokens",
-                                                 "chunk_overlap", "node_merge_threshold", "edge_merge_threshold",
+                                                 "chunk_overlap", "node_merge_threshold", "node_ask_threshold",
+                                                 "node_ask_top_k", "edge_merge_threshold",
                                                  "edge_ask_threshold",
                                                  "check_max_tokens", "no_embed", "title_threshold",
                                                  "content_threshold", "lookback", "linker")},
@@ -581,12 +603,13 @@ def main():
     ap.add_argument("--label", choices=["kg", "llm"], default="kg",
                     help="kg: MiniRAG-style extraction, labels from a graph diff, no LLM classification; "
                          "llm: fact pairs + LLM verification of every candidate (ablation)")
-    ap.add_argument("--edit-scope", choices=["joint", "section", "hunks"], default=cfg["EDIT_SCOPE"],
-                    help="--label kg: joint = one call extracts the changed sentences of both sides together "
-                         "(default); section = two calls, whole old / new section; hunks = two calls, changed "
-                         "sentences only (ablations)")
+    ap.add_argument("--edit-scope", choices=["split", "joint", "section", "hunks"], default=cfg["EDIT_SCOPE"],
+                    help="--label kg: split = one call per side, its changed sentences with its own context "
+                         "sentences and infobox (default, no leak between revisions); joint = one call sees both "
+                         "sides; section = two calls, whole old / new section; hunks = two calls, changed "
+                         "sentences without context (ablations)")
     ap.add_argument("--context-sentences", type=int, default=cfg["CONTEXT_SENTENCES"],
-                    help="--edit-scope joint: unchanged sentences shown before and after each change (no facts)")
+                    help="--edit-scope split / joint: unchanged sentences shown before and after each change (no facts)")
     ap.add_argument("--extract", choices=["facts", "records"], default=cfg["EXTRACT"],
                     help="--label kg: facts = old KGC fact JSON (default); records = MiniRAG entity/relationship "
                          "records (ablation)")
@@ -598,6 +621,11 @@ def main():
                     help="--label kg: edit graphs from the section only, without the infobox as context (ablation)")
     ap.add_argument("--node-merge-threshold", type=float, default=cfg["NODE_MERGE_THRESHOLD"],
                     help="--label kg: two normalized node names merge above this fuzzy score (difflib ratio)")
+    ap.add_argument("--node-ask-threshold", type=float, default=cfg["NODE_ASK_THRESHOLD"],
+                    help="--label kg: an original-only and a revised-only node with a name cosine above this -> "
+                         "one yes/no SLM question (same entity?)")
+    ap.add_argument("--node-ask-top-k", type=int, default=cfg["NODE_ASK_TOP_K"],
+                    help="--label kg: candidates asked per original-only node (best cosine first)")
     ap.add_argument("--edge-merge-threshold", type=float, default=cfg["EDGE_MERGE_THRESHOLD"],
                     help="--label kg: statements between two nodes merge above this relation cosine")
     ap.add_argument("--edge-ask-threshold", type=float, default=cfg["EDGE_ASK_THRESHOLD"],

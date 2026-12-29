@@ -1,5 +1,12 @@
 """
-Joint extraction of an edit (--edit-scope joint, the default of --label kg).
+Extraction of an edit: the changed sentences only, with context sentences.
+
+--edit-scope split (default): each side in its own call (build_side_prompt,
+kgc/prompts.py SIDE_EXTRACT_PROMPT). The call sees one revision only (its
+changed sentences, its own context sentences, its own infobox), so no fact of
+the other revision can leak into its graph.
+
+--edit-scope joint (ablation): one call gets both sides.
 
 Extracting the old and the new section in two separate calls lets the small LM
 name the same entity and word the same relation differently on the two sides,
@@ -14,7 +21,8 @@ The LM still only extracts: it does not compare the texts or give labels.
                                  tokens of ORIGINAL + REVISED text; a change
                                  larger than that is cut into aligned pieces
                                  (i-th chunk of each side, MiniRAG chunking)
-  build_prompt(...)              one prompt per group, the infobox as context
+  build_side_prompt(...)         split: one prompt per group and side, that side's text only
+  build_prompt(...)              joint: one prompt per group, the infobox as context
   parse_response(text)           -> (old ents, old rels, new ents, new rels, salvaged)
 """
 from __future__ import annotations
@@ -26,15 +34,17 @@ from common.diff import split_sentences, word_changes
 from common.llm_json import parse_json_object
 from .chunking import chunking_by_token_size, count_tokens
 from .facts import _fact, _salvage, facts_to_records
-from .prompts import INFOBOX_CONTEXT, JOINT_CHANGE, JOINT_EXTRACT_PROMPT, VALUE_RULES, type_definitions
+from .prompts import (DATE_RULE, INFOBOX_CONTEXT, JOINT_CHANGE, JOINT_EXTRACT_PROMPT, SIDE_EXTRACT_PROMPT,
+                      SIDE_PASSAGE, type_definitions)
 
 NONE = "(none)"
 
 
 def changes(old: str, new: str, n_context: int = 1) -> list[dict]:
-    """Same blocks as common.diff.hunks, with up to ``n_context`` sentences of the
-    revised text before and after each one (the same sentences in both texts when
-    they are not changed themselves)."""
+    """Same blocks as common.diff.hunks, with up to ``n_context`` sentences before
+    and after each one: "before" / "after" from the revised text (joint),
+    "before_old" / "after_old" from the original text (split: each side only
+    sees its own revision)."""
     sa, sb = split_sentences(old), split_sentences(new)
     out = []
     for op, i1, i2, j1, j2 in difflib.SequenceMatcher(a=sa, b=sb, autojunk=False).get_opcodes():
@@ -45,7 +55,10 @@ def changes(old: str, new: str, n_context: int = 1) -> list[dict]:
             continue                       # whitespace / punctuation only, as in hunks()
         before = " ".join(sb[max(0, j1 - n_context):j1]) if n_context else ""
         after = " ".join(sb[j2:j2 + n_context]) if n_context else ""
-        out.append({"old": o, "new": n, "before": before, "after": after})
+        before_old = " ".join(sa[max(0, i1 - n_context):i1]) if n_context else ""
+        after_old = " ".join(sa[i2:i2 + n_context]) if n_context else ""
+        out.append({"old": o, "new": n, "before": before, "after": after,
+                    "before_old": before_old, "after_old": after_old})
     return out
 
 
@@ -64,10 +77,12 @@ def _split(c: dict, budget: int, overlap: int) -> list[dict]:
         return [x["content"] for x in cs if x["chunk_order_index"] == 0 or x["tokens"] > overlap]
     po, pn = pieces(c["old"]), pieces(c["new"])
     out = []
-    for i in range(max(len(po), len(pn))):
+    last = max(len(po), len(pn)) - 1
+    for i in range(last + 1):
         out.append({"old": po[i] if i < len(po) else "", "new": pn[i] if i < len(pn) else "",
-                    "before": c["before"] if i == 0 else "", "after": c["after"] if i == max(len(po), len(pn)) - 1
-                    else ""})
+                    "before": c["before"] if i == 0 else "", "after": c["after"] if i == last else "",
+                    "before_old": c.get("before_old", "") if i == 0 else "",
+                    "after_old": c.get("after_old", "") if i == last else ""})
     return out
 
 
@@ -92,9 +107,27 @@ def build_prompt(title: str, section: str, group: list[dict], context: str | Non
                                            new=c["new"] or NONE, after=c["after"] or NONE)
                        for k, c in enumerate(group, 1))
     prompt = JOINT_EXTRACT_PROMPT.format(title=title, section=section, types=type_definitions(),
-                                         value_rules=VALUE_RULES, changes=blocks)
+                                         date_rule=DATE_RULE, changes=blocks)
     if context:
         prompt = prompt.replace("Change 1\n", INFOBOX_CONTEXT.format(context=context) + "Change 1\n", 1)
+    return prompt
+
+
+def build_side_prompt(title: str, section: str, group: list[dict], side: str,
+                      context: str | None = None) -> str | None:
+    """split: the passages of one side of a group (None when that side has no
+    text: a pure insertion or deletion). Context sentences come from the same
+    side; ``context`` is the infobox of that side's revision."""
+    before, after = ("before_old", "after_old") if side == "old" else ("before", "after")
+    parts = [c for c in group if c[side]]
+    if not parts:
+        return None
+    blocks = "\n".join(SIDE_PASSAGE.format(k=k, before=c[before] or NONE, text=c[side], after=c[after] or NONE)
+                       for k, c in enumerate(parts, 1))
+    prompt = SIDE_EXTRACT_PROMPT.format(title=title, section=section, types=type_definitions(),
+                                        date_rule=DATE_RULE, passages=blocks)
+    if context:
+        prompt = prompt.replace("Passage 1\n", INFOBOX_CONTEXT.format(context=context) + "Passage 1\n", 1)
     return prompt
 
 
@@ -103,7 +136,7 @@ def _facts(raw) -> list[dict]:
     for f in map(_fact, raw if isinstance(raw, list) else []):
         if f is None:
             continue
-        k = (f["subject"], f["relation"], f["object"], f["time"])
+        k = (f["subject"], f["relation"], f["object"])
         if k not in seen:
             seen.add(k)
             out.append(f)

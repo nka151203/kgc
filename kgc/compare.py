@@ -19,7 +19,7 @@ from __future__ import annotations
 from common.llm_json import parse_json_object
 
 from .graph import DocKG, ENTITY_OBJECT_TYPES, _contains, _dot, _initials, _unit, jaccard, norm, strings_differ, tokens
-from .values import compatible, parse_value
+from .values import compatible, date_value, parse_value
 from .prompts import FACT_TYPES
 
 FIELDS = ("subject", "relation", "object", "time")
@@ -32,6 +32,7 @@ def _fact(x) -> dict | None:
     for k in ("time", "value"):
         v = x.get(k)
         f[k] = str(v).strip() if v not in (None, "", "null") else ""
+    f["value"] = f["value"] or date_value(f["object"]) or ""      # a date is written in the object
     return f if (f["subject"] or f["object"]) else None
 
 

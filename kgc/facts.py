@@ -2,15 +2,17 @@
 Fact extraction (the old KGC representation, kgc/prompts.py EXTRACT_PROMPT) as
 the input of the MiniRAG-style graph (kgc/minirag.py EntityGraph).
 
-The small LM lists atomic facts as JSON, one call per chunk:
-  {"subject", "relation", "object", "value", "type", "time", "evidence"}
+The small LM lists atomic facts as JSON, one call per chunk, five fields:
+  {"subject", "subject_type", "relation", "object", "object_type"}
+relation in English, subject / object in the text's language, a date in the fixed
+form YYYY-MM-DD-hh:mm. No "evidence", "value" or "time": they cost output tokens.
+Code finds what they gave: the typed value of an entity (kgc/values.py
+entity_value: a date in the fixed form, the number of a QUANTITY) and the sentence
+of a statement in the hunk (kgc/graphdiff.py).
 Code turns each fact into graph records:
-  subject  -> entity node, no type of its own (typed by the votes it gets as the
-              object of other facts, in the edit and in the article's KG)
-  object   -> entity node of the fact's type, with its typed value
-  relation -> edge subject -- object (description = relation, evidence kept)
-  time     -> when it is not the object itself, a time node linked to the
-              subject by the same relation
+  subject  -> entity node of subject_type, with its value
+  object   -> entity node of object_type, with its value
+  relation -> edge subject -- object (description = relation)
 Everything after this (MiniRAG merge, section nodes, aliases, graph diff) is
 unchanged.
 """
@@ -20,8 +22,8 @@ import json
 import re
 
 from common.llm_json import parse_json_object
-from .prompts import EXTRACT_PROMPT, FACT_TYPES, INFOBOX_CONTEXT, VALUE_RULES, type_definitions
-from .values import parse_value
+from .prompts import DATE_RULE, EXTRACT_PROMPT, FACT_TYPES, INFOBOX_CONTEXT, type_definitions
+from .values import canonical_date, entity_value
 
 UNIT_KIND = "part of a section (text, and tables in markdown)"
 
@@ -30,7 +32,7 @@ def build_prompt(title: str, section: str, text: str, context: str | None = None
     """The old KGC prompt; with ``context`` (the infobox of the revision) placed
     before the unit, as context only: facts come from the unit."""
     prompt = EXTRACT_PROMPT.format(title=title, section=section, kind=UNIT_KIND, text=text,
-                                   types=type_definitions(), value_rules=VALUE_RULES)
+                                   types=type_definitions(), date_rule=DATE_RULE)
     if context:
         prompt = prompt.replace('Unit:\n"""', INFOBOX_CONTEXT.format(context=context) + 'Unit:\n"""', 1)
     return prompt
@@ -47,10 +49,15 @@ def _fact(f) -> dict | None:
     subj, obj = _null(f.get("subject")), _null(f.get("object"))
     if not subj or not obj:
         return None
-    ftype = str(f.get("type") or "OTHER").strip().upper()
-    return {"subject": subj, "relation": _null(f.get("relation")) or "", "object": obj,
-            "value": _null(f.get("value")), "type": ftype if ftype in FACT_TYPES else "OTHER",
-            "time": _null(f.get("time")), "evidence": _null(f.get("evidence")) or ""}
+    def typ(key):
+        t = str(f.get(key) or "OTHER").strip().upper()
+        return t if t in FACT_TYPES else "OTHER"
+    subj, obj = canonical_date(subj) or subj, canonical_date(obj) or obj   # one spelling per date: one node
+    st, ot = typ("subject_type"), typ("object_type")
+    return {"subject": subj, "subject_type": st, "relation": _null(f.get("relation")) or "", "object": obj,
+            "object_type": ot,
+            # found by code, not written by the LM: a date in the fixed form, the number of a quantity
+            "subject_value": entity_value(subj, st), "object_value": entity_value(obj, ot)}
 
 
 def _salvage(text: str) -> list:
@@ -102,7 +109,7 @@ def parse_facts(response: str) -> tuple[list[dict], bool]:
     for f in map(_fact, raw):
         if f is None:
             continue
-        k = (f["subject"], f["relation"], f["object"], f["time"])
+        k = (f["subject"], f["relation"], f["object"])
         if k not in seen:                  # repeated facts (a looping model) count once
             seen.add(k)
             facts.append(f)
@@ -113,15 +120,11 @@ def facts_to_records(facts: list[dict]) -> tuple[list[dict], list[dict]]:
     """(entities, relationships) for EntityGraph.add."""
     ents, rels = [], []
     for f in facts:
-        ents.append({"name": f["subject"], "type": None, "description": "", "value": None})
-        ents.append({"name": f["object"], "type": f["type"].lower(), "description": "", "value": f["value"]})
-        rels.append({"source": f["subject"], "target": f["object"], "description": f["relation"],
-                     "keywords": "", "evidence": f["evidence"]})
-        t = f["time"]
-        if t and parse_value(t) and parse_value(t) != parse_value(f["value"]):
-            ents.append({"name": t, "type": "time", "description": "", "value": t})
-            rels.append({"source": f["subject"], "target": t, "description": f["relation"],
-                         "keywords": "", "evidence": f["evidence"]})
+        ents.append({"name": f["subject"], "type": f["subject_type"].lower(), "description": "",
+                     "value": f["subject_value"]})
+        ents.append({"name": f["object"], "type": f["object_type"].lower(), "description": "",
+                     "value": f["object_value"]})
+        rels.append({"source": f["subject"], "target": f["object"], "description": f["relation"], "keywords": ""})
     return ents, rels
 
 

@@ -22,7 +22,7 @@ CDC/
 │   ├── config.py             # hyperparameter (tune ở đây, hoặc --config bản copy)
 │   ├── chunking.py           # cắt chunk theo token như MiniRAG (1200, chồng lấn 100)
 │   ├── facts.py              # trích fact (định dạng KGC cũ) -> node + cạnh của đồ thị
-│   ├── joint.py              # trích chung câu bị sửa của bản cũ + bản mới trong 1 request (mặc định)
+│   ├── joint.py              # trích câu bị sửa: mỗi bên 1 request (split, mặc định) hoặc chung 1 request (joint)
 │   ├── minirag.py            # đồ thị thực thể–section (gộp theo tên); record MiniRAG cho --extract records
 │   ├── graphdiff.py          # so hai đồ thị của chỗ sửa: gộp node (fuzzy), gộp cạnh, thay thế -> nhãn
 │   ├── values.py             # so giá trị ngày / khoảng thời gian / số đã chuẩn hóa
@@ -180,30 +180,33 @@ Mục tiêu là chạy được với **SLM**. WikiSTAR đưa nguyên section c�
 - SLM **trích fact** từ những đoạn ngắn, và trả lời **câu hỏi có/không** về một cặp câu;
 - **nhãn do phép so hai đồ thị quyết định**, không có lần gọi LLM nào để chọn nhãn.
 
-`kgc/run.py` nhận cùng đầu vào với WikiSTAR (`v0` và `vk`), dùng cùng bước ghép section, dự đoán đa nhãn như WikiSTAR, và được chấm bằng cùng bộ chấm. Cache LLM nằm ở `CDC/result/kgc/<model>/llm_cache.jsonl`, dùng chung cho mọi cấu hình. Kết quả nằm ở `CDC/result/kgc/<model>/kg_joint/` (mặc định), hoặc `kg[_noinfobox][_hunks][_records]/` cho các ablation trích riêng từng bên (`kg/` là thiết kế trích riêng cả section trước đây).
+`kgc/run.py` nhận cùng đầu vào với WikiSTAR (`v0` và `vk`), dùng cùng bước ghép section, dự đoán đa nhãn như WikiSTAR, và được chấm bằng cùng bộ chấm. Cache LLM nằm ở `CDC/result/kgc/<model>/llm_cache.jsonl`, dùng chung cho mọi cấu hình. Kết quả nằm ở `CDC/result/kgc/<model>/kg_split/` (mặc định), hoặc `kg[_noinfobox][_joint|_hunks][_records]/` cho các ablation (`kg/` là thiết kế trích cả section trước đây).
 
 **Pipeline** (`--label kg`, mặc định), cho mỗi cặp `(v0, vk)`:
 
 1. **Ghép section** (`common/sections.py`, `--linker strict` mặc định, giống mọi phương pháp): cho ra các section có thay đổi của vk kèm section trước đó.
 2. **Diff câu** (`common/diff.py`): các *hunk* (câu cũ, câu mới). Không còn hunk → `NO_CHANGE`.
 3. **Hai đồ thị nhỏ cho mỗi chỗ sửa**: chỉ dựng đồ thị cho **các câu bị sửa của hai section có diff**, không dựng KG cho cả bài v0.
-   - **Trích chung hai bên** (`kgc/joint.py`, `--edit-scope joint`, mặc định): **1 request cho mỗi section bị sửa** chứa các câu bị sửa của *cả* bản cũ (ORIGINAL) lẫn bản mới (REVISED), cộng `--context-sentences` (1) câu không đổi trước và sau mỗi chỗ sửa làm ngữ cảnh (không trích fact từ câu ngữ cảnh). SLM liệt kê fact của từng bên trong cùng một câu trả lời và **dùng cùng một tên cho cùng một thực thể, cùng một cách viết cho quan hệ cùng nghĩa**; cái gì khác (ngày, số, tên, nơi, phủ định, hành động) thì chép đúng như mỗi bên viết. SLM không so sánh và không gán nhãn. Lý do: khi trích hai bên ở hai lần gọi riêng, SLM đặt tên khác nhau cho cùng một thứ, nên chỉ khoảng 35% node cũ tìm được node tương ứng ở bản mới (qwen36_a3b), và luật thay thế không có node neo để so.
+   - **Trích riêng từng bên** (`kgc/joint.py`, `--edit-scope split`, mặc định): các chỗ sửa của một section được gom nhóm (tối đa `--chunk-tokens` (1200) token văn bản cũ + mới mỗi nhóm), rồi **mỗi bên của mỗi nhóm có 1 request riêng** (`SIDE_EXTRACT_PROMPT`). Request của bản cũ chỉ thấy các câu bị sửa của bản cũ, `--context-sentences` (1) câu không đổi trước và sau lấy *từ bản cũ*, và infobox *của v0*; request của bản mới tương tự với vk. **Không request nào thấy revision kia**, nên SLM không thể chép thông tin từ bên này sang bên kia (rò rỉ thông tin), cũng không thể ngầm so sánh hai bên. Không trích fact từ câu ngữ cảnh. Nếu một bên trống (chỉ thêm hoặc chỉ xoá) thì bên đó không có request. Một chỗ sửa lớn hơn ngân sách được cắt thành các mảnh như MiniRAG (`kgc/chunking.py`), mảnh thứ i của bản cũ đi cùng nhóm với mảnh thứ i của bản mới.
      ```
-     {"old": [facts của ORIGINAL], "new": [facts của REVISED]}
+     {"facts": [facts của đoạn văn]}          (một request cho bản cũ, một request cho bản mới)
      ```
-     Một request chứa tối đa `--chunk-tokens` (1200) token văn bản cũ + mới; section có nhiều chỗ sửa được chia thành nhiều request. Một chỗ sửa lớn hơn mức đó (ví dụ cặp section ghép nhầm) được cắt thành các mảnh như MiniRAG (`kgc/chunking.py`), mỗi bên nửa ngân sách, mảnh thứ i của bản cũ đi với mảnh thứ i của bản mới.
-   - **Infobox của bài được đặt trong prompt làm ngữ cảnh** (`kgc/prompts.py`, `INFOBOX_CONTEXT`; infobox của v0, giống vk trừ khi chính infobox bị sửa): nó giúp SLM gọi đúng tên đầy đủ và biết thực thể là gì (người, nơi, đơn vị, ngày...). Không trích fact nào từ infobox, nên infobox không tốn request riêng và không thêm node. Nếu section bị sửa chính là infobox thì không thêm ngữ cảnh. `--no-infobox` bỏ phần ngữ cảnh này (ablation).
-   - Ablation trích riêng từng bên (2 request cho mỗi chỗ sửa, `G_old` và `G_new` trích độc lập, có cắt chunk MiniRAG `--chunk-tokens`/`--chunk-overlap`): `--edit-scope section` (cả section cũ / mới: thiết kế trước, thư mục `kg/`) và `--edit-scope hunks` (chỉ các câu bị sửa).
-   - **Định dạng fact** (`kgc/facts.py`) là của KGC cũ (`kgc/prompts.py`, `EXTRACT_PROMPT`; prompt trích chung là `JOINT_EXTRACT_PROMPT` với cùng luật):
+   - Ablation `--edit-scope joint`: **1 request thấy cả hai bên** (ORIGINAL và REVISED) và được yêu cầu dùng cùng một tên cho cùng một thực thể (`JOINT_EXTRACT_PROMPT`, trả về `{"old": [...], "new": [...]}`). Cách này giữ được nhiều node chung hơn, nhưng **có rủi ro rò rỉ**: SLM thấy bản kia nên có thể chép fact hoặc tên từ bên này sang bên kia, và việc "viết giống nhau phần không đổi" đã là một dạng so sánh do SLM làm.
+   - **Infobox của bài được đặt trong prompt làm ngữ cảnh** (`kgc/prompts.py`, `INFOBOX_CONTEXT`; `split`: infobox của chính revision đó; `joint`: infobox của v0): nó giúp SLM gọi đúng tên đầy đủ và biết thực thể là gì (người, nơi, đơn vị, ngày...). Không trích fact nào từ infobox, nên infobox không tốn request riêng và không thêm node. Nếu section bị sửa chính là infobox thì không thêm ngữ cảnh. `--no-infobox` bỏ phần ngữ cảnh này (ablation).
+   - Ablation khác, cũng trích riêng từng bên, cắt chunk MiniRAG `--chunk-tokens`/`--chunk-overlap`: `--edit-scope section` (cả section cũ / mới: thiết kế trước, thư mục `kg/`) và `--edit-scope hunks` (chỉ các câu bị sửa, không có câu ngữ cảnh).
+   - **Định dạng fact** (`kgc/facts.py`) là của KGC cũ (`kgc/prompts.py`, `EXTRACT_PROMPT`; `SIDE_EXTRACT_PROMPT` và `JOINT_EXTRACT_PROMPT` dùng cùng luật):
      ```
-     {"facts": [{"subject", "relation", "object", "value", "type", "time", "evidence"}]}
+     {"facts": [{"subject", "subject_type", "relation", "object", "object_type"}]}
      ```
-     `type` là `TIME/PERSON/LOCATION/QUANTITY/EVENT/OTHER`, định nghĩa bằng chính taxonomy. `value` là **giá trị chuẩn hóa** của ngày, khoảng thời gian và số (`kgc/values.py`). Code đổi mỗi fact thành phần tử của đồ thị: `subject` → node không có loại riêng (nhận loại khi là `object` của fact khác); `object` → node có `type` và `value`; `relation` → cạnh, giữ chiều và `evidence`; `time` (khi khác `object`) → node thời gian.
+     **Ngôn ngữ:** `subject` và `object` giữ nguyên ngôn ngữ của văn bản (chép nguyên văn tên, số, ngày); **`relation` viết bằng tiếng Anh** (cụm động từ ngắn: `attacked`, `commanded by`, `did not capture`), giữ nguyên phủ định và chiều. Lý do: relation là thứ duy nhất được so bằng embedding (gộp cạnh, luật thay thế) và đưa vào câu hỏi có/không; mô hình embedding và SLM chủ yếu học trên tiếng Anh, và hai bên viết cùng một cụm tiếng Anh thì gộp được ngay bằng chuẩn hoá. Relation không bao giờ được so với văn bản (xác định chỗ sửa dùng tên node).
+     **Không có trường `evidence`** (cả `--label llm`): SLM không phải chép lại câu, nên ít token output hơn. Khi cần câu gốc (câu hỏi có/không), code tự tìm câu của hunk chứa nhiều từ của hai đầu cạnh nhất. Một cạnh được tính là nằm trong chỗ sửa khi tên một trong hai đầu của nó xuất hiện trong hunk có từ bị đổi.
+     **Tuple 5 trường, mỗi thực thể một loại**: `subject_type` và `object_type` là `TIME/PERSON/LOCATION/QUANTITY/EVENT/OTHER` ("thực thể có loại T khi một T_CONFLICT sẽ thay đổi nó", định nghĩa lấy từ chính taxonomy). Không có `value`, `time`, `evidence`: SLM viết ít hơn, code tự tìm những gì các trường đó từng cung cấp. **Ngày viết theo một mẫu cố định 7 ô ngay trong `subject`/`object`**: `YYYY-MM-DD-hh:mm MÙA BUỔI`, **ô nào văn bản không nói rõ thì ghi `X`**, ví dụ `1907-X-X-X:X X X` (chỉ có năm), `1907-12-X-X:X X X` (tháng và năm), `1907-12-12-17:20 X X` (đủ ngày giờ), `2021-02-X-10:30 SPRING X` (10h30, mùa xuân, tháng 2/2021). **Chỉ ghi những gì có trên mặt chữ**: không suy mùa từ tháng, không suy buổi từ giờ, không lấy năm hay ngày từ chỗ khác. **Ô mùa**: `SPRING`, `SUMMER`, `AUTUMN`, `WINTER`, hoặc hai mùa liền nhau nối bằng `-` cho giao mùa (`1950-X-X-X:X AUTUMN-WINTER X` cho "thu – đông 1950"); hai mùa không liền nhau thì ô mùa thành `X`. **Ô buổi**: `MORNING`, `NOON`, `AFTERNOON`, `EVENING`, `NIGHT` (`1972-12-18-X:X X NIGHT` cho "đêm 18/12/1972"). Không có ngày: `X-X-X-X:X SPRING X`. Nếu SLM bỏ hẳn hai ô cuối thì code đọc như `X X`. Code đưa mọi cách viết của SLM về đúng một dạng (`1972-5-3-XX:XX` → `1972-05-03-X:X X X`; giao mùa theo thứ tự trong năm, nên "hè – xuân" và "xuân – hè" là một), nên cùng một ngày luôn là cùng một node: "3/5/1972" và "3 tháng 5 năm 1972" cho cùng node `1972-05-03-X:X X X`. **So hai ngày**: mọi phần cả hai cùng có phải bằng nhau. Một mùa khớp với chính nó và với giao mùa chứa nó (`AUTUMN` / `AUTUMN-WINTER`), khác với mùa khác (`AUTUMN-WINTER` / `SPRING-SUMMER` → TIME_CONFLICT). Buổi chỉ khớp với chính nó. Mùa không được so với tháng, buổi không được so với giờ (mỗi văn bản có thể chia khác nhau), nên coi là chưa biết. Node ngày được coi là nằm trong chỗ sửa khi mọi con số đã biết của nó (1972, 5, 3) có trong câu bị sửa; ngày có mùa hoặc buổi thì chỉ cần câu đó có từ bị sửa, vì từ "thu", "đêm" viết bằng tiếng Việt trong văn bản và code không tra từ điển. **Số do code đọc từ object** của thực thể `QUANTITY` (`kgc/values.py`, `entity_value`): "khoảng 1.200 quân" → `1200`, "1,500 troops" → `1500`, "2,5 km" → `2.5`. Object có từ hai số trở lên, hoặc viết số bằng chữ ("hai tuần"), thì không có giá trị và được so bằng tên. Chữ chỉ hàng không được hiểu ("10 nghìn" → `10`), vì muốn hiểu phải viết luật riêng cho ngôn ngữ. Code đổi mỗi fact thành phần tử của đồ thị: `subject` → node loại `subject_type`; `object` → node loại `object_type`; mỗi node mang giá trị do code tìm (nếu có); `relation` → cạnh, giữ chiều. Loại của node là loại được gán nhiều nhất qua mọi lần nhắc; node có giá trị ngày luôn là TIME, giá trị số luôn là QUANTITY.
    - `--max-tokens` (8192) giới hạn mỗi câu trả lời. JSON bị cắt dở vẫn giữ các fact đã viết xong (với trích chung: fact trước khoá `"new"` thuộc bản cũ, sau đó thuộc bản mới), fact lặp lại chỉ tính một lần. Ablation `--extract records` (chỉ khi trích riêng từng bên): định dạng record của MiniRAG (`kgc/minirag.py`).
    - Node thực thể **nối với node section** nhắc đến nó. Mỗi node mang **tên chuẩn hóa** (`kgc/minirag.py`, `canon_name`): chuẩn hóa Unicode, bỏ dấu câu và ký tự đặc biệt, gộp dấu cách, viết hoa toàn bộ. Dấu tiếng Việt được giữ ("Hà" khác "Hạ"). Cùng tên chuẩn hóa là cùng node.
-4. **So hai đồ thị** (`kgc/graphdiff.py`). Phần gộp chỉ dựa vào fact thật: **không embedding, không hỏi SLM khi gộp node**.
+4. **So hai đồ thị** (`kgc/graphdiff.py`). Gộp node theo tên trước (chỉ code), rồi **gióng node** bằng embedding và câu hỏi có/không cho SLM.
    - **Gộp node** (trong một đồ thị và giữa hai đồ thị): hai tên chuẩn hóa gộp khi `fuzzy_score` (tỉ lệ giống ký tự của difflib) `> --node-merge-threshold` (0,95). Ngoại lệ: tên TIME chỉ gộp khi giống hệt; tên có số chỉ gộp khi các số trùng nhau (`SƯ ĐOÀN 304` và `SƯ ĐOÀN 308` luôn là hai node). Tên dài sai đúng một ký tự (khoảng 0,97) gộp được; `304`/`308` (0,909) thì không.
-   - **Gộp cạnh**: đây là **chỗ duy nhất dùng embedding**. Giữa hai node có ở cả hai bản, so từng đôi câu **cùng chiều** theo cosine của hai cụm quan hệ (giống hệt sau chuẩn hóa thì tính là 1):
+   - **Gióng node** (graph alignment, `--node-ask-threshold` 0,7, `--node-ask-top-k` 2): sau bước trên, một node chỉ có ở bản cũ và một node chỉ có ở bản mới có thể vẫn là cùng một thực thể, chỉ viết khác ("Chiến tranh Đông Dương" / "cuộc Chiến tranh Đông Dương", độ giống ký tự 0,898; "lực lượng VNDCCH" / "quân đội VNDCCH", 0,781). Code chọn ứng viên: không phải node TIME (ngày được so bằng giá trị), loại tương thích, số trùng hoặc là dạng viết tắt (`47` / `1947`, tối thiểu hai chữ số, nên `304` / `308` không bao giờ được hỏi), cosine embedding của hai tên `> 0,7`, tối đa 2 ứng viên tốt nhất cho mỗi node cũ. Mỗi ứng viên là **1 câu hỏi có/không** cho SLM (`SAME_ENTITY_PROMPT`: "hai tên có cùng chỉ một thực thể, chỉ khác cách viết không? Số, ngày, nơi, người hay phe khác là thực thể khác"). Các cặp "có" được ghép 1–1 theo cosine cao nhất trước rồi gộp; sau đó toàn bộ đồ thị được tính lại (node chung, chỗ sửa, thay thế, ghép cặp). SLM chỉ trả lời có/không về **tên**, không xem câu và không gán nhãn.
+   - **Gộp cạnh**: Giữa hai node có ở cả hai bản, so từng đôi câu **cùng chiều** theo cosine của hai cụm quan hệ (giống hệt sau chuẩn hóa thì tính là 1):
 
      | Cosine | Làm gì |
      |---|---|
@@ -213,18 +216,19 @@ Mục tiêu là chạy được với **SLM**. WikiSTAR đưa nguyên section c�
 
      (Giá trị lấy từ `kgc/config.py`.)
    - **Đọc thay đổi**, chỉ ở những chỗ diff đổi chữ:
-     - **thay thế**: một node chỉ có ở bản cũ (T) và một node chỉ có ở bản mới (U) cùng nối với **một node giữ nguyên, bằng cùng quan hệ** (cùng chiều, cosine > `EDGE_MERGE_THRESHOLD`; không hỏi SLM). Nghĩa là U đã thay chỗ T. Code so giá trị chuẩn hóa (ngày, số, khoảng thời gian): tương thích thì chỉ là viết lại (`3 May 1901` → `3/5/1901`), không thì là conflict theo loại của T/U;
+     - **thay thế**: một node chỉ có ở bản cũ (T) và một node chỉ có ở bản mới (U) cùng nối với **một node giữ nguyên, bằng cùng quan hệ** (cùng chiều, cosine > `EDGE_MERGE_THRESHOLD`; không hỏi SLM). Nghĩa là U đã thay chỗ T. Code so giá trị chuẩn hóa (ngày, số, khoảng thời gian): tương thích thì chỉ là viết lại (`khoảng 1.200 quân` → `1.200 lính`, cùng `1200`; ngày kém chính xác hơn như `1972-05-X-X:X X X` so với `1972-05-03-X:X X X`), không thì là conflict theo loại của T/U;
+     - **ghép trong câu bị sửa** (luật `pairing`, khi không có node neo): một câu đổi cả hai đầu của cùng một fact ("Sư đoàn 304 có 1.200 quân" → "Sư đoàn 308 có 1.500 quân") thì không còn node giữ nguyên để luật thay thế bám vào. Trong cùng một hunk, node chỉ có ở bản cũ và node chỉ có ở bản mới **cùng loại**, chưa được luật nào giải thích, là cùng một chi tiết bị đổi: mỗi loại có đúng một cũ và một mới thì ghép luôn; nhiều hơn thì ghép theo câu giống nhất (cùng vai subject/object, cosine quan hệ > `EDGE_MERGE_THRESHOLD`). Sau đó so giá trị như thay thế. Node `OTHER` và node khác loại không được ghép. Luật này chỉ dùng được vì giờ **mọi thực thể đều có loại** (`subject_type`, `object_type`);
      - **hai câu giữa cùng hai node giữ nguyên** vẫn tách sau khi gộp cạnh (một câu chỉ có ở bản cũ, một câu chỉ có ở bản mới), ở chỗ diff đổi chữ: quan hệ đã đổi. Câu hỏi có/không ở bước gộp cạnh là **câu hỏi duy nhất** gửi cho SLM sau bước trích;
-     - **xóa**: node chỉ có ở bản cũ, không bị thay, và section mới không còn nhắc tới.
+     - **xóa**: node chỉ có ở bản cũ, không bị thay hay ghép, và section mới không còn nhắc tới.
 
    | Kết quả so | Nhãn |
    |---|---|
-   | thay thế, giá trị khác | `{TIME, PERSON, LOCATION, QUANTITY, EVENT}_CONFLICT` theo loại của node |
+   | thay thế hoặc ghép trong câu bị sửa, giá trị khác | `{TIME, PERSON, LOCATION, QUANTITY, EVENT}_CONFLICT` theo loại của node |
    | hai câu giữa cùng hai node vẫn tách sau khi gộp cạnh (cosine ≤ `EDGE_ASK_THRESHOLD`, khác chiều, hoặc SLM nói "không") | `EVENT_CONFLICT` |
    | node cũ không bị thay và section mới không còn nhắc tới, hoặc mất dấu `[^N]` | `INFO_LOSS` |
    | không có gì ở trên | `NO_CHANGE` → `PARAPHRASE` |
 
-   Thay thế mà cả hai node đều chưa có loại (thường là `subject` được viết lại) không có nhãn, và cũng không bị tính là INFO_LOSS (luật `substitution_untyped`). Câu trả lời không có "yes"/"no" được tính là "cùng nghĩa" và được đếm (`unanswered`).
+   Vì subject cũng có loại, subject bị thay ("Sư đoàn 304 tấn công…" → "Sư đoàn 308 tấn công…") ra nhãn theo loại của nó. Thay thế mà cả hai node đều là `OTHER` không có nhãn, và cũng không bị tính là INFO_LOSS (luật `substitution_untyped`). Câu trả lời không có "yes"/"no" được tính là "cùng nghĩa" và được đếm (`unanswered`).
 5. **Nhãn của section**: giữ mọi nhãn khác nhau (đa nhãn), rồi chiếu xuống đoạn như WikiSTAR.
 
 Tri thức về nhãn chỉ gồm ánh xạ của taxonomy. Không có luật riêng cho ngôn ngữ, lĩnh vực hay dataset, và không có ví dụ lấy từ dataset trong prompt.
@@ -242,11 +246,12 @@ python CDC/kgc/run.py --dry-run                  # đếm request trích xuất,
 python CDC/kgc/run.py --limit-docs 2             # chạy thử
 python CDC/kgc/run.py                            # 65 bài, v1 v2 v3
 python CDC/kgc/run.py --no-infobox               # ablation: không infobox
+python CDC/kgc/run.py --edit-scope joint         # ablation: 1 request thấy cả hai bên (rủi ro rò rỉ)
 python CDC/kgc/run.py --edit-scope section       # ablation: trích riêng từng bên, cả section (thiết kế trước)
-python CDC/kgc/run.py --edit-scope hunks         # ablation: trích riêng từng bên, chỉ câu bị sửa
+python CDC/kgc/run.py --edit-scope hunks         # ablation: trích riêng từng bên, chỉ câu bị sửa, không ngữ cảnh
 python CDC/kgc/run.py --edit-scope section --extract records  # ablation: record MiniRAG thay cho fact
 python CDC/kgc/run.py --label llm                # ablation: LLM phân loại
-python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg_joint/metrics.json
+python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg_split/metrics.json
 ```
 
 **Hyperparameter nằm trong `kgc/config.py`**, gom một chỗ để tune. Thứ tự ưu tiên: cờ dòng lệnh > file `--config` > `kgc/config.py`. Để thử một cấu hình, copy file, sửa các tên cần đổi (các tên khác giữ giá trị mặc định), rồi chạy:
@@ -256,9 +261,10 @@ python CDC/kgc/run.py --config my_config.py
 ```
 Tên không có trong `kgc/config.py` sẽ bị báo lỗi, để tránh gõ sai. `metrics.json` ghi file config (`run.config`) và mọi giá trị đã dùng (`run.params`). Linker (`--linker`) và ba ngưỡng của nó (`--title-threshold`, `--content-threshold`, `--lookback`) **không** nằm trong config: chúng phải giống nhau cho mọi phương pháp để tất cả cùng phân loại một tập cặp section.
 
-Tuỳ chọn: `--no-infobox`, `--edit-scope` (`joint`/`section`/`hunks`), `--extract` (`facts`/`records`). Siêu tham số (tên trong `kgc/config.py` viết hoa, cờ tương ứng viết thường có gạch ngang):
+Tuỳ chọn: `--no-infobox`, `--edit-scope` (`split`/`joint`/`section`/`hunks`), `--extract` (`facts`/`records`). Siêu tham số (tên trong `kgc/config.py` viết hoa, cờ tương ứng viết thường có gạch ngang):
 - trích xuất: `--max-tokens` (8192; 0 = mặc định của server), `--chunk-tokens` (1200: chunk MiniRAG, và với trích chung là số token văn bản tối đa của một request), `--chunk-overlap` (100), `--context-sentences` (1, trích chung);
 - gộp node: `--node-merge-threshold` (0,95, fuzzy score trên tên chuẩn hóa);
+- gióng node: `--node-ask-threshold` (0,7, cosine của hai tên để hỏi SLM "cùng thực thể?"), `--node-ask-top-k` (2, số ứng viên hỏi cho mỗi node cũ);
 - cạnh và câu hỏi: `--edge-merge-threshold` (0,95, gộp luôn), `--edge-ask-threshold` (0,75, từ đây đến 0,95 thì hỏi SLM), `--check-max-tokens` (16, trần của mỗi câu trả lời có/không);
 - linker (giống mọi phương pháp): `--linker` (`strict`/`wikistar`), `--title-threshold`, `--content-threshold`, `--lookback`.
 
@@ -298,7 +304,7 @@ So `output tokens per request` và `answers_at_max_tokens` của hai lần chạ
 
 **Đánh giá**: dùng bộ chấm chuẩn giống WikiSTAR. Phần chẩn đoán (`kgc/evaluate.py`) in ra:
 - số node của hai bên, số node có ở cả hai bên, số tên gộp bằng fuzzy score; số thay thế (và số thay thế cùng giá trị); số câu hỏi có/không, số câu trả lời không có yes/no, số cặp node còn nhiều câu sau khi gộp cạnh;
-- mỗi luật (`substitution`, `substitution_untyped`, `relation` (tách vì cosine thấp hoặc khác chiều), `relation_slm` (SLM nói "không"), `removal`, `citation`) cho ra bao nhiêu phát hiện, bao nhiêu nhãn trong đó là nhãn gold của section, và phân bố nhãn;
+- mỗi luật (`substitution`, `pairing`, `substitution_untyped`, `relation` (tách vì cosine thấp hoặc khác chiều), `relation_slm` (SLM nói "không"), `removal`, `citation`) cho ra bao nhiêu phát hiện, bao nhiêu nhãn trong đó là nhãn gold của section, và phân bố nhãn;
 - với đoạn contradiction và INFO_LOSS: section có được gửi không, có phát hiện không, có đúng nhãn không;
 - số đoạn PARAPHRASE mà section không có phát hiện nào.
 

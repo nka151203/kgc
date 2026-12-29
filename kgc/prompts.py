@@ -4,25 +4,38 @@ FACT_TYPES = ("TIME", "PERSON", "LOCATION", "QUANTITY", "EVENT", "OTHER")
 
 # Fact types are the label categories of the taxonomy (common/labels.py):
 # no hand-written type glosses. {types} is filled by type_definitions().
-VALUE_RULES = """- value = the object in a fixed form when it is a date, a time of day, a duration or a number, else null:
-  date "YYYY-MM-DD" with unknown parts as X (e.g. "XXXX-07-15", "1968-XX-XX"), plus " hh:mm" for a time of day;
+DATE_RULE = """- A date or a time of day (as subject or object) is always written in the fixed form
+  YYYY-MM-DD-hh:mm SEASON PART (month, day, hour and minute with two digits), every part the text does not state
+  as X. Not as the text writes it.
+  SEASON: SPRING, SUMMER, AUTUMN or WINTER, or two adjacent seasons joined by "-" for a transition (SPRING-SUMMER).
+  PART of the day: MORNING, NOON, AFTERNOON, EVENING or NIGHT.
+  Examples: "1907-X-X-X:X X X" (1907), "1907-12-X-X:X X X" (December 1907), "1907-12-12-17:20 X X" (17:20 on 12
+  December 1907), "1907-X-X-X:X SPRING-SUMMER X" (spring-summer of 1907), "1907-12-12-X:X X NIGHT" (the night of 12
+  December 1907), "X-X-X-X:X X MORNING" (one morning).
+- Write only what the text itself states: no season from the month, no part of the day from the hour, no year or
+  date from elsewhere. Not stated -> X."""
+
+# --label llm only: its fact pairs of an edit keep a value and a time.
+VALUE_RULES = DATE_RULE + """
+- value = the object in a fixed form when it is a duration or a number, else null:
   duration in ISO 8601 (e.g. "P3M", "P45D", "PT2H"); number as plain digits (e.g. "1500", "2.5").
-  null for names and other text, also when a name contains a number.
-- time = when the claim holds, in the same date form, or null."""
+  null for dates (the object is already in its fixed form), names and other text, also when a name contains a number.
+- time = when the claim holds, in the same date form YYYY-MM-DD-hh:mm, or null."""
 
 EXTRACT_PROMPT = """You extract atomic factual claims from one unit of the Wikipedia article "{title}" (section "{section}"). The unit is a {kind}.
 
 Return only JSON of the form:
-{{"facts": [{{"subject": "...", "relation": "...", "object": "...", "value": "... or null", "type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER", "time": "... or null", "evidence": "..."}}]}}
+{{"facts": [{{"subject": "...", "subject_type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER", "relation": "...", "object": "...", "object_type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER"}}]}}
 
 Rules:
-- One fact per checkable detail. A fact has type T when changing it would be a T_CONFLICT:
+- One fact per checkable detail: subject -- relation -> object.
+- subject_type and object_type = what each entity is. An entity has type T when a T_CONFLICT would alter it:
 {types}
   OTHER = anything else.
-- subject = the entity or event the detail is about, named fully (the full name of the event, not "the event").
-- object = the detail itself. Copy names, numbers and dates exactly as written. Keep the unit's language.
-{value_rules}
-- evidence = the shortest sentence or clause of the unit that states the fact, copied verbatim.
+- subject = the entity or event the detail is about, named fully (the full name of the event, not "the event"), in the unit's language.
+- relation = how the subject relates to the object, as a short verb phrase in English (e.g. "attacked", "commanded by", "took place on", "did not capture"), whatever the language of the text. Keep its meaning exactly: a negation, a modality or a change of direction stays in the relation.
+- object = the detail itself. Copy names and numbers exactly as written (a date: in the fixed form below). Keep the unit's language.
+{date_rule}
 - Ignore citation markers such as [^3].
 
 Unit:
@@ -43,7 +56,7 @@ Return only JSON of the form:
 Rules:
 - One pair per checkable detail that differs between the two texts: a date, a person or faction, a place, a number, an action / cause / objective / outcome, or a citation marker. Skip details stated identically in both.
 - "old": null when the detail exists only in the revised text; "new": null when the revised text no longer states it.
-- Copy names, numbers and dates exactly as written, without the change markers. Write the parts that did not change identically on both sides.
+- Copy names and numbers exactly as written (a date: in the fixed form below), without the change markers. Write the parts that did not change identically on both sides.
 - subject = the entity or event the detail is about, named fully; relation = how they relate; object = the detail itself.
 {value_rules}
 - A removed citation marker [^N] is a detail: subject = the claim it supports, relation = "cited by", object = the marker.
@@ -108,6 +121,13 @@ def type_definitions() -> str:
 # ---- --label kg: yes/no meaning checks of the graph diff (kgc/graphdiff.py) ----
 # The small LM only answers yes or no about two statements; the label comes from the graph.
 
+SAME_ENTITY_PROMPT = """Two revisions of the section "{section}" of the Wikipedia article "{title}" name an entity.
+
+ORIGINAL: "{old}"
+REVISED: "{new}"
+
+Do the two names refer to the same entity, only worded differently (an added or dropped word, a synonym, a short or a full form)? Another number, date, place, person or side is another entity. Answer only yes or no."""
+
 SAME_RELATION_PROMPT = """Two revisions of the section "{section}" of the Wikipedia article "{title}" relate the same two entities.
 
 ORIGINAL: {old}
@@ -125,23 +145,56 @@ JOINT_EXTRACT_PROMPT = """You extract atomic factual claims from an edit of the 
 
 Return only JSON of the form:
 {{"old": [facts of ORIGINAL], "new": [facts of REVISED]}}
-with each fact {{"subject": "...", "relation": "...", "object": "...", "value": "... or null", "type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER", "time": "... or null", "evidence": "..."}}
+with each fact {{"subject": "...", "subject_type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER", "relation": "...", "object": "...", "object_type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER"}}
 
 Rules:
 - List the facts of each text on its own side, every checkable detail, also the details the two texts share. Do not compare the texts and do not leave out a fact because the other side states it too.
-- Consistent names: when both texts refer to the same entity or event, write its subject / object name identically on both sides (its fullest form). When both texts state a relation with the same meaning, word it identically. Everything a text states differently (another date, number, name, place, a negation, another action) is written exactly as that text states it.
+- Consistent names: when both texts refer to the same entity or event, write its subject / object name identically on both sides (its fullest form). When both texts state a relation with the same meaning, write the same English relation on both sides. Everything a text states differently is kept as that text states it: another date (in the fixed form), number, name or place in the object; a negation or another action in the relation.
 - Do not extract facts from the CONTEXT sentences.
-- One fact per checkable detail. A fact has type T when changing it would be a T_CONFLICT:
+- One fact per checkable detail: subject -- relation -> object.
+- subject_type and object_type = what each entity is. An entity has type T when a T_CONFLICT would alter it:
 {types}
   OTHER = anything else.
-- subject = the entity or event the detail is about, named fully (the full name of the event, not "the event").
-- object = the detail itself. Copy names, numbers and dates exactly as written. Keep the text's language.
-{value_rules}
-- evidence = the shortest sentence or clause of that side's text that states the fact, copied verbatim.
+- subject = the entity or event the detail is about, named fully (the full name of the event, not "the event"), in the text's language.
+- relation = how the subject relates to the object, as a short verb phrase in English (e.g. "attacked", "commanded by", "took place on", "did not capture"), whatever the language of the text. Keep its meaning exactly: a negation, a modality or a change of direction stays in the relation.
+- object = the detail itself. Copy names and numbers exactly as written (a date: in the fixed form below). Keep the text's language.
+{date_rule}
 - Ignore citation markers such as [^3].
 - A side that is "(none)" has no facts: [].
 
 {changes}
+"""
+
+# --edit-scope split (default): each side of an edit in its own call. The call sees
+# one text only (its changed sentences, its own context, its own infobox): nothing
+# of the other revision can leak into its facts.
+SIDE_EXTRACT_PROMPT = """You extract atomic factual claims from passages of the Wikipedia article "{title}" (section "{section}"). CONTEXT sentences around each passage only help to understand it.
+
+Return only JSON of the form:
+{{"facts": [{{"subject": "...", "subject_type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER", "relation": "...", "object": "...", "object_type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER"}}]}}
+
+Rules:
+- Every checkable detail of the passages, one fact each: subject -- relation -> object.
+- Do not extract facts from the CONTEXT sentences.
+- subject_type and object_type = what each entity is. An entity has type T when a T_CONFLICT would alter it:
+{types}
+  OTHER = anything else.
+- subject = the entity or event the detail is about, named fully (the full name of the event, not "the event"), in the text's language.
+- relation = how the subject relates to the object, as a short verb phrase in English (e.g. "attacked", "commanded by", "took place on", "did not capture"), whatever the language of the text. Keep its meaning exactly: a negation, a modality or a change of direction stays in the relation.
+- object = the detail itself. Copy names and numbers exactly as written (a date: in the fixed form below). Keep the text's language.
+{date_rule}
+- Ignore citation markers such as [^3].
+
+{passages}
+"""
+
+SIDE_PASSAGE = """Passage {k}
+CONTEXT before: {before}
+TEXT:
+\"\"\"
+{text}
+\"\"\"
+CONTEXT after: {after}
 """
 
 JOINT_CHANGE = """Change {k}

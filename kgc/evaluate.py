@@ -165,10 +165,12 @@ def print_report(report: dict) -> None:
     if run.get("label") == "kg" and run.get("graph"):       # --label kg: two small graphs per edit
         g = run["graph"]
         print(f"  graphs: {g.get('old_nodes', 0)} old / {g.get('new_nodes', 0)} new nodes, "
-              f"{g.get('kept_nodes', 0)} on both sides ({g.get('fuzzy_merges', 0)} names merged by fuzzy score); "
-              f"{g.get('substitutions', 0)} substitutions ({g.get('substitutions_same_value', 0)} with the same "
+              f"{g.get('kept_nodes', 0)} on both sides ({g.get('fuzzy_merges', 0)} names merged by fuzzy score, "
+              f"{g.get('slm_node_merges', 0)} node pairs aligned by the SLM); "
+              f"{g.get('substitutions', 0)} substitutions + {g.get('pairings', 0)} pairings ({g.get('substitutions_same_value', 0)} with the same "
               f"value)")
-        print(f"  yes/no questions to the SLM: {g.get('slm_edge_checks', 0)} same-relation "
+        print(f"  yes/no questions to the SLM: {g.get('slm_node_checks', 0)} same-entity, "
+              f"{g.get('slm_edge_checks', 0)} same-relation "
               f"({g.get('unanswered', 0)} without a yes/no); {g.get('multi_edge_pairs', 0)} node pairs keep "
               f"several statements after edge merging")
     print_standard_report(report)
