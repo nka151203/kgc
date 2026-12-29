@@ -27,21 +27,22 @@ every label comes from the diff of two small graphs.
                 The infobox is put in the prompt as context (full names, what
                 the entities are), no fact is extracted from it (--no-infobox
                 to ablate). No graph of the whole article. Entity nodes linked
-                to section nodes, merged by name only (time: identical name).
+                to section nodes, merged by identical normalized name only.
                 --max-tokens caps each answer.
-  4. graph diff (kgc/graphdiff.py): nodes merged on normalized names
-                (fuzzy > --node-merge-threshold 0.95; time names identical;
-                names with numbers need the same numbers), then aligned by the
-                SLM (name cosine > --node-ask-threshold 0.7: "same entity?").
-                A conflict label needs a decision: an old-only node replaced
-                by a new-only one -> {TYPE}_CONFLICT when code finds different
-                typed values (dates, numbers with the same unit) or different
-                numbers in the names, else when the SLM says "not the same
-                entity"; statements between kept nodes merged above
-                --edge-merge-threshold 0.95, an old one left apart in a changed
-                sentence and its closest new one (cosine > --edge-ask-threshold
-                0.5) -> "can both be true?", "no" -> EVENT_CONFLICT; old node
-                gone and not mentioned any more, or [^N] gone -> INFO_LOSS;
+  4. graph diff (kgc/graphdiff.py): a node is its normalized name (only
+                identical names are one node), then nodes aligned by the SLM
+                (name cosine > --node-ask-threshold 0.7: "same entity?", with
+                the sentence of each). Every fact keeps the hunks it was
+                extracted from ("in a changed sentence?"). No surface rule
+                gives a label: an old-only node replaced by a new-only one ->
+                {TYPE}_CONFLICT when code finds different typed values (dates,
+                numbers with the same unit), else when the SLM says "not the
+                same entity"; statements between kept nodes merged above
+                --edge-merge-threshold 0.95, an old one left apart from a
+                changed sentence and its closest new one (cosine >
+                --edge-ask-threshold 0.5) -> "can both be true?", "no" ->
+                EVENT_CONFLICT; an old node gone -> "does the revised text
+                still state this?", "no" -> INFO_LOSS; [^N] gone -> INFO_LOSS;
                 none -> NO_CHANGE
   5. predict  : section labels -> paragraphs with WikiSTAR's projection
 
@@ -388,6 +389,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         context = infobox_context(d, "v0", u["old_section"])   # same in v0 and vk unless the infobox is edited
         n_with_infobox += bool(context)
         u["joint_prompts"] = [J.build_prompt(titles[d], u["section"], g, context or None) for g in groups]
+        u["joint_origins"] = [J.group_origin(g) for g in groups]
         for p in u["joint_prompts"]:
             prompts.setdefault(p, None)
     for u in [] if joint else with_hunks:
@@ -400,9 +402,12 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
             sec = u["old_section"] if side == "old" else u["section"]
             if args.edit_scope == "split":
                 context = infobox_context(d, rev, sec)
-                ps = [p for p in (J.build_side_prompt(titles[d], sec, g, side, context or None) for g in groups) if p]
+                built = [(J.build_side_prompt(titles[d], sec, g, side, context or None), J.group_origin(g, side))
+                         for g in groups]
+                ps = [p for p, _ in built if p]
                 n_with_infobox += bool(context and ps)
                 u[f"{side}_parts"] = [(sec, ps)] if ps else []
+                u[f"{side}_origins"] = [o for p, o in built if p]
                 for p in ps:
                     prompts.setdefault(p, None)
                 continue
@@ -473,7 +478,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
             n_salvaged += salvaged and bool(ents)
             n_capped += bool(args.max_tokens and res[1] and (res[1].get("completion_tokens") or 0) >= args.max_tokens)
 
-    # ---- 3. two small graphs per edit: node merging (normalized names), substitutions ----
+    # ---- 3. two small graphs per edit: a node is its normalized name; substitutions ----
     diffs = {}
     for u in with_hunks:
         graphs = []
@@ -481,16 +486,22 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
             g = EntityGraph()
             if joint:
                 title = u["old_section"] if side == "old" else u["section"]
-                for p in u["joint_prompts"]:
-                    g.add(*prompts[p][2 * i:2 * i + 2], section=title)
+                for p, o in zip(u["joint_prompts"], u["joint_origins"]):
+                    g.add(*prompts[p][2 * i:2 * i + 2], section=title, origin=o)
             else:
+                # where the facts come from (hunk indexes): split -> the prompt's group;
+                # hunks -> every hunk (one text of all changed sentences); section -> unknown
+                origins = u.get(f"{side}_origins")
+                every = frozenset(range(len(u["hunks"]))) if args.edit_scope == "hunks" else None
                 for title, ps in u[f"{side}_parts"]:
-                    for p in ps:
-                        g.add(*prompts[p], section=title)
+                    for j, p in enumerate(ps):
+                        g.add(*prompts[p], section=title, origin=origins[j] if origins else every)
             graphs.append(g)
         diffs[u["key"]] = SectionDiff(*graphs, u["old_section"], u["section"], u["hunks"], u["new"], kg_embed,
-                                      args.node_merge_threshold, args.edge_merge_threshold, args.edge_ask_threshold,
-                                      args.node_ask_threshold, args.node_ask_top_k)
+                                      edge_merge_threshold=args.edge_merge_threshold,
+                                      edge_ask_threshold=args.edge_ask_threshold,
+                                      node_ask_threshold=args.node_ask_threshold,
+                                      node_ask_top_k=args.node_ask_top_k)
 
     # ---- 4. yes/no questions to the SLM: statements left apart between two kept nodes ----
     check_params = {"max_tokens": args.check_max_tokens} if args.check_max_tokens else {}
@@ -513,17 +524,20 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     node_answers = ask({k: sd.node_prompts(titles_of[k]) for k, sd in diffs.items()}, "same-entity")
     for k, sd in diffs.items():
         sd.set_node_answers(node_answers[k])
-    # then, in one round: substitutions code could not decide ("same entity?") and
-    # statements left apart between two kept nodes ("can both be true?")
-    jobs, n_verify = {}, {}
+    # then, in one round: substitutions code could not decide ("same entity?"),
+    # statements left apart between two kept nodes ("can both be true?") and
+    # original nodes the revision may no longer state ("still stated?")
+    jobs, cuts = {}, {}
     for k, sd in diffs.items():
-        v = sd.verify_prompts(titles_of[k])
-        n_verify[k] = len(v)
-        jobs[k] = v + sd.edge_prompts(titles_of[k])
-    answers = ask(jobs, "same-entity / same-relation")
+        v, e, r = sd.verify_prompts(titles_of[k]), sd.edge_prompts(titles_of[k]), sd.removal_prompts(titles_of[k])
+        cuts[k] = (len(v), len(v) + len(e))
+        jobs[k] = v + e + r
+    answers = ask(jobs, "same-entity / same-relation / still-stated")
     for k, sd in diffs.items():
-        sd.set_verify_answers(answers[k][:n_verify[k]])
-        sd.set_edge_answers(answers[k][n_verify[k]:])
+        a, b = cuts[k]
+        sd.set_verify_answers(answers[k][:a])
+        sd.set_edge_answers(answers[k][a:b])
+        sd.set_removal_answers(answers[k][b:])
 
     # ---- 5. labels ----
     pred_by_section, records = {}, []
@@ -565,7 +579,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         "config": args.config_file,
         "params": {k: getattr(args, k) for k in ("extract", "max_tokens", "no_infobox", "edit_scope",
                                                  "context_sentences", "chunk_tokens",
-                                                 "chunk_overlap", "node_merge_threshold", "node_ask_threshold",
+                                                 "chunk_overlap", "node_ask_threshold",
                                                  "node_ask_top_k", "edge_merge_threshold",
                                                  "edge_ask_threshold",
                                                  "check_max_tokens", "no_embed", "title_threshold",
@@ -630,8 +644,6 @@ def main():
     ap.add_argument("--chunk-overlap", type=int, default=cfg["CHUNK_OVERLAP"], help="MiniRAG chunk overlap (tokens)")
     ap.add_argument("--no-infobox", action="store_true", default=cfg["NO_INFOBOX"],
                     help="--label kg: edit graphs from the section only, without the infobox as context (ablation)")
-    ap.add_argument("--node-merge-threshold", type=float, default=cfg["NODE_MERGE_THRESHOLD"],
-                    help="--label kg: two normalized node names merge above this fuzzy score (difflib ratio)")
     ap.add_argument("--node-ask-threshold", type=float, default=cfg["NODE_ASK_THRESHOLD"],
                     help="--label kg: an original-only and a revised-only node with a name cosine above this -> "
                          "one yes/no SLM question (same entity?)")

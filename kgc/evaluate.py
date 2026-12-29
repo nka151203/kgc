@@ -165,15 +165,15 @@ def print_report(report: dict) -> None:
     if run.get("label") == "kg" and run.get("graph"):       # --label kg: two small graphs per edit
         g = run["graph"]
         print(f"  graphs: {g.get('old_nodes', 0)} old / {g.get('new_nodes', 0)} new nodes, "
-              f"{g.get('kept_nodes', 0)} on both sides ({g.get('fuzzy_merges', 0)} names merged by fuzzy score, "
+              f"{g.get('kept_nodes', 0)} on both sides (identical normalized names, "
               f"{g.get('slm_node_merges', 0)} node pairs aligned by the SLM); "
               f"{g.get('substitutions', 0)} substitutions + {g.get('pairings', 0)} pairings ({g.get('substitutions_same_value', 0)} the same; "
-              f"decided by value {g.get('decided_by_value', 0)}, by numbers in the names {g.get('decided_by_numbers', 0)}, "
-              f"the rest by the SLM)")
+              f"decided by value {g.get('decided_by_value', 0)}, the rest by the SLM)")
         print(f"  yes/no questions to the SLM: {g.get('slm_node_checks', 0)} same-entity (alignment), "
               f"{g.get('slm_verify_checks', 0)} same-entity (substitutions), "
-              f"{g.get('slm_edge_checks', 0)} same-relation "
-              f"({g.get('unanswered', 0)} without a yes/no); {g.get('multi_edge_pairs', 0)} node pairs keep "
+              f"{g.get('slm_edge_checks', 0)} same-relation, "
+              f"{g.get('slm_removal_checks', 0)} still-stated ({g.get('removals_still_stated', 0)} yes); "
+              f"{g.get('unanswered', 0)} without a yes/no; {g.get('multi_edge_pairs', 0)} node pairs keep "
               f"several statements after edge merging")
         print(f"  extraction gaps: {g.get('sections_with_unexplained_numbers', 0)} sections with a changed number "
               f"that no extracted node writes")

@@ -30,7 +30,6 @@ CHUNK_OVERLAP = 100          # MiniRAG chunk overlap (tokens)
 MAX_TOKENS = 8192            # cap on each extraction answer (0 = server default)
 
 # ---- graph diff (kgc/graphdiff.py) ----
-NODE_MERGE_THRESHOLD = 0.95  # two normalized node names merge above this fuzzy score (difflib ratio)
 NODE_ASK_THRESHOLD = 0.7     # graph alignment: an original-only and a revised-only node whose names have an
                              # embedding cosine above this -> one yes/no SLM question ("same entity?")
 NODE_ASK_TOP_K = 2           # at most this many candidates (best cosine first) asked per original-only node

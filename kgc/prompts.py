@@ -121,19 +121,39 @@ def type_definitions() -> str:
 # ---- --label kg: yes/no meaning checks of the graph diff (kgc/graphdiff.py) ----
 # The small LM only answers yes or no about two statements; the label comes from the graph.
 
+# The yes/no questions give the SLM the sentences, not only the names: code finds
+# the changed sentence each fact was extracted from (the LM writes no evidence).
+NONE_TEXT = "(not found)"
+DELETED_TEXT = "(the sentence was deleted)"
+MEANING_REMINDER = ("A different number, date, place or person is a different meaning, "
+                    "even when only one word or digit differs.")
+
 SAME_ENTITY_PROMPT = """Two revisions of the section "{section}" of the Wikipedia article "{title}" name an entity.
 
-ORIGINAL: "{old}"
-REVISED: "{new}"
+ORIGINAL sentence: "{old_text}"
+ORIGINAL name: "{old}"
+REVISED sentence: "{new_text}"
+REVISED name: "{new}"
 
-Do the two names refer to the same entity, only worded differently (an added or dropped word, a synonym, a short or a full form)? Another number, date, place, person or side is another entity. Answer only yes or no."""
+Do the two names refer to the same entity, only worded differently (an added or dropped word, a synonym, a short or a full form)? """ + MEANING_REMINDER + """ Answer only yes or no."""
 
 SAME_RELATION_PROMPT = """Two revisions of the section "{section}" of the Wikipedia article "{title}" relate the same two entities.
 
-ORIGINAL: {old}
-REVISED: {new}
+ORIGINAL sentence: "{old_text}"
+ORIGINAL statement: {old}
+REVISED sentence: "{new_text}"
+REVISED statement: {new}
 
-Can both statements be true together (the revised one rewords the original or adds detail, it does not contradict it)? Answer only yes or no."""
+Can both statements be true together (the revised one rewords the original or adds detail, it does not contradict it)? """ + MEANING_REMINDER + """ Answer only yes or no."""
+
+STILL_STATED_PROMPT = """A sentence of the section "{section}" of the Wikipedia article "{title}" was revised.
+
+ORIGINAL sentence: "{old_text}"
+Facts of the ORIGINAL:
+{claims}
+REVISED text: "{new_text}"
+
+Does the REVISED text still state these facts (worded the same or differently)? """ + MEANING_REMINDER + """ Answer only yes or no."""
 
 
 # ---- --label kg, --edit-scope joint (default): one call extracts both sides of an edit ----

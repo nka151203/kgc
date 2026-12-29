@@ -141,8 +141,9 @@ def parse_records(response: str) -> tuple[list[dict], list[dict]]:
 # graph (MiniRAG merge rules; name-only merging)
 # --------------------------------------------------------------------------- #
 def _new_edge() -> dict:
-    """items: every statement on the edge as (source node, relation)."""
-    return {"description": set(), "keywords": set(), "sections": set(), "items": set()}
+    """items: every statement on the edge as (source node, relation); origins: the
+    hunks (indexes of the sentence diff) each statement was extracted from."""
+    return {"description": set(), "keywords": set(), "sections": set(), "items": set(), "origins": {}}
 
 
 class EntityGraph:
@@ -155,6 +156,7 @@ class EntityGraph:
         self.values: dict[str, str] = {}
         self.desc: dict[str, set] = defaultdict(set)
         self.secs: dict[str, set] = defaultdict(set)        # entity node -> section nodes
+        self.origins: dict[str, set] = {}                   # entity node -> hunks it was extracted from
         self.edges: dict[tuple, dict] = {}
 
     @staticmethod
@@ -162,8 +164,13 @@ class EntityGraph:
         """The normalized name (canon_name): the same name is the same node."""
         return canon_name(ent["name"])
 
-    def add(self, ents: list[dict], rels: list[dict], section: str) -> None:
-        """Records of one chunk of ``section``."""
+    def _origin(self, k: str, origin) -> None:
+        if origin is not None:
+            self.origins.setdefault(k, set()).update(origin)
+
+    def add(self, ents: list[dict], rels: list[dict], section: str, origin=None) -> None:
+        """Records of one chunk of ``section``; ``origin``: the hunks (sentence diff
+        indexes) the chunk's text came from, kept for every node and statement."""
         local = {}
         for e in ents:
             k = self.key(e)
@@ -180,6 +187,7 @@ class EntityGraph:
             if e.get("description"):
                 self.desc[k].add(e["description"])
             self.secs[k].add(section)
+            self._origin(k, origin)
         for r in rels:
             a = local.get(canon_name(r["source"])) or canon_name(r["source"])
             b = local.get(canon_name(r["target"])) or canon_name(r["target"])
@@ -190,10 +198,13 @@ class EntityGraph:
                     self.names[k] = name
                     self.votes[k]["other"] += 0
                 self.secs[k].add(section)
+                self._origin(k, origin)
             e = self.edges.setdefault(tuple(sorted((a, b))), _new_edge())
             if r["description"]:
                 e["description"].add(r["description"])
                 e["items"].add((a, r["description"]))
+                if origin is not None:
+                    e["origins"].setdefault((a, r["description"]), set()).update(origin)
             if r["keywords"]:
                 e["keywords"].add(r["keywords"])
             e["sections"].add(section)
@@ -209,6 +220,8 @@ class EntityGraph:
                 g.values.setdefault(m, self.values[k])
             g.desc[m] |= self.desc[k]
             g.secs[m] |= self.secs[k]
+            if k in self.origins:
+                g.origins.setdefault(m, set()).update(self.origins[k])
         for (a, b), e in self.edges.items():
             ma, mb = mapping.get(a, a), mapping.get(b, b)
             if ma == mb:
@@ -217,6 +230,8 @@ class EntityGraph:
             for f in ("description", "keywords", "sections"):
                 m[f] |= e[f]
             m["items"] |= {(mapping.get(src, src), rel) for src, rel in e["items"]}
+            for (src, rel), o in e.get("origins", {}).items():
+                m["origins"].setdefault((mapping.get(src, src), rel), set()).update(o)
         return g
 
     def node_type(self, node: str | None) -> str | None:

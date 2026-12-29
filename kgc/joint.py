@@ -53,12 +53,13 @@ def changes(old: str, new: str, n_context: int = 1) -> list[dict]:
         o, n = " ".join(sa[i1:i2]), " ".join(sb[j1:j2])
         if not word_changes(o, n) and o and n:
             continue                       # whitespace / punctuation only, as in hunks()
+        index = len(out)                   # = the index of the same block in common.diff.hunks
         before = " ".join(sb[max(0, j1 - n_context):j1]) if n_context else ""
         after = " ".join(sb[j2:j2 + n_context]) if n_context else ""
         before_old = " ".join(sa[max(0, i1 - n_context):i1]) if n_context else ""
         after_old = " ".join(sa[i2:i2 + n_context]) if n_context else ""
         out.append({"old": o, "new": n, "before": before, "after": after,
-                    "before_old": before_old, "after_old": after_old})
+                    "before_old": before_old, "after_old": after_old, "index": index})
     return out
 
 
@@ -82,7 +83,7 @@ def _split(c: dict, budget: int, overlap: int) -> list[dict]:
         out.append({"old": po[i] if i < len(po) else "", "new": pn[i] if i < len(pn) else "",
                     "before": c["before"] if i == 0 else "", "after": c["after"] if i == last else "",
                     "before_old": c.get("before_old", "") if i == 0 else "",
-                    "after_old": c.get("after_old", "") if i == last else ""})
+                    "after_old": c.get("after_old", "") if i == last else "", "index": c.get("index")})
     return out
 
 
@@ -129,6 +130,12 @@ def build_side_prompt(title: str, section: str, group: list[dict], side: str,
     if context:
         prompt = prompt.replace("Passage 1\n", INFOBOX_CONTEXT.format(context=context) + "Passage 1\n", 1)
     return prompt
+
+
+def group_origin(group: list[dict], side: str | None = None) -> frozenset:
+    """The hunks a prompt's facts come from: the changes of the group with text on
+    ``side`` (both sides when None)."""
+    return frozenset(c["index"] for c in group if c.get("index") is not None and (side is None or c[side]))
 
 
 def _facts(raw) -> list[dict]:
