@@ -1,0 +1,1060 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Xem đồ thị KGC</title>
+    <style>
+      :root {
+        --bg: #f7f8fa;
+        --panel: #fff;
+        --ink: #1c2330;
+        --mut: #667085;
+        --line: #dfe3ea;
+        --sel: #e8eefc;
+        --old: #c2410c;
+        --oldb: #fff1e8;
+        --new: #0f766e;
+        --newb: #e6f7f4;
+        --same: #475467;
+        --sameb: #eef1f5;
+        --bad: #b42318;
+        --badb: #fdeceb;
+        --hit: #ffe066;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #12151b;
+          --panel: #1a1f28;
+          --ink: #e6e9ef;
+          --mut: #98a2b3;
+          --line: #2d3440;
+          --sel: #24304a;
+          --old: #fb923c;
+          --oldb: #3a2415;
+          --new: #2dd4bf;
+          --newb: #12332f;
+          --same: #b4bcc9;
+          --sameb: #272e39;
+          --bad: #f97066;
+          --badb: #3b1d1d;
+          --hit: #a07800;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        height: 100vh;
+        display: flex;
+        background: var(--bg);
+        color: var(--ink);
+        font:
+          14px/1.45 system-ui,
+          "Segoe UI",
+          sans-serif;
+      }
+      aside {
+        width: 290px;
+        flex: none;
+        border-right: 1px solid var(--line);
+        background: var(--panel);
+        display: flex;
+        flex-direction: column;
+      }
+      aside header {
+        padding: 12px;
+        border-bottom: 1px solid var(--line);
+      }
+      h1 {
+        font-size: 16px;
+        margin: 0 0 8px;
+      }
+      select,
+      button {
+        font: inherit;
+        color: inherit;
+        background: var(--bg);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 5px 9px;
+        cursor: pointer;
+      }
+      aside label {
+        display: block;
+        color: var(--mut);
+        font-size: 12px;
+        margin-top: 6px;
+      }
+      aside select {
+        width: 100%;
+        color: var(--ink);
+        font-size: 14px;
+      }
+      #sum {
+        margin: 8px 0 0;
+        color: var(--mut);
+      }
+      #warn {
+        margin: 8px 0 0;
+        color: var(--bad);
+      }
+      #list {
+        overflow: auto;
+        flex: 1;
+      }
+      .it {
+        display: block;
+        width: 100%;
+        text-align: left;
+        border: 0;
+        border-bottom: 1px solid var(--line);
+        border-radius: 0;
+        background: none;
+        padding: 8px 12px;
+      }
+      .it {
+        border-left: 4px solid transparent;
+      }
+      .it.wrong {
+        border-left-color: var(--bad);
+        background: var(--badb);
+      }
+      .it.wrong b {
+        color: var(--bad);
+      }
+      .it.on {
+        background: var(--sel);
+        outline: 2px solid var(--same);
+        outline-offset: -2px;
+      }
+      .it b {
+        display: block;
+        font-weight: 600;
+      }
+      .it small {
+        color: var(--mut);
+      }
+      .bad {
+        color: var(--bad);
+      }
+      .ok {
+        color: var(--new);
+      }
+      main {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+      }
+      .txt {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 12px;
+        padding: 10px 14px;
+        height: 27vh;
+        border-bottom: 1px solid var(--line);
+        background: var(--panel);
+      }
+      .txt > div {
+        overflow: auto;
+        min-width: 0;
+        position: relative;
+      }
+      #ref {
+        padding: 6px 14px;
+        border-bottom: 1px solid var(--line);
+        background: var(--panel);
+        overflow-wrap: anywhere;
+      }
+      #ref small {
+        display: block;
+        color: var(--mut);
+      }
+      mark {
+        background: var(--hit);
+        color: var(--ink);
+        border-radius: 2px;
+        border-bottom: 2px solid var(--ink);
+      }
+      mark.part {
+        background: none;
+        border-bottom: 2px dashed var(--bad);
+      }
+      #msg {
+        padding: 24px;
+        font-size: 15px;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      .txt h2 {
+        font-size: 13px;
+        margin: 0 0 4px;
+      }
+      .txt p {
+        margin: 0 0 6px;
+      }
+      del {
+        background: var(--oldb);
+        color: var(--old);
+        text-decoration: none;
+      }
+      ins {
+        background: var(--newb);
+        color: var(--new);
+        text-decoration: none;
+      }
+      .bar {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        flex-wrap: wrap;
+        padding: 8px 14px;
+        border-bottom: 1px solid var(--line);
+      }
+      .bar button.on {
+        background: var(--sel);
+        font-weight: 600;
+      }
+      .lg {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        color: var(--mut);
+      }
+      .lg i {
+        width: 14px;
+        height: 12px;
+        border-radius: 3px;
+        border: 1.5px solid;
+      }
+      .g {
+        flex: 1;
+        display: flex;
+        min-height: 0;
+      }
+      .pane {
+        flex: 1;
+        min-width: 0;
+        position: relative;
+        border-right: 1px solid var(--line);
+      }
+      .pane span {
+        position: absolute;
+        left: 10px;
+        top: 8px;
+        font-weight: 600;
+      }
+      svg {
+        width: 100%;
+        height: 100%;
+        display: block;
+        cursor: grab;
+        touch-action: none;
+      }
+      #find {
+        width: 270px;
+        flex: none;
+        overflow: auto;
+        padding: 10px 12px;
+        background: var(--panel);
+      }
+      #find h2 {
+        font-size: 13px;
+        margin: 0 0 6px;
+      }
+      #find button {
+        display: block;
+        width: 100%;
+        text-align: left;
+        margin-bottom: 6px;
+        overflow-wrap: anywhere;
+      }
+      text {
+        font-size: 11.5px;
+        fill: var(--ink);
+        pointer-events: none;
+      }
+      .el {
+        font-size: 10.5px;
+        fill: var(--mut);
+        paint-order: stroke;
+        stroke: var(--bg);
+        stroke-width: 4px;
+      }
+      .n {
+        cursor: move;
+      }
+      .dim {
+        opacity: 0.13;
+      }
+      @media (max-width: 900px) {
+        body {
+          flex-direction: column;
+          height: auto;
+        }
+        aside {
+          width: 100%;
+          max-height: 35vh;
+        }
+        .g {
+          flex-direction: column;
+        }
+        .pane {
+          height: 70vh;
+          flex: none;
+        }
+        #find {
+          width: 100%;
+        }
+        .txt {
+          grid-template-columns: 1fr;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <aside>
+      <header>
+        <h1>Đồ thị KGC</h1>
+        <label>Bài đã chạy<select id="fdoc"></select></label><label>Gold label<select id="fgold"></select></label>
+        <p id="sum"></p>
+        <p id="warn" hidden></p>
+      </header>
+      <div id="list"></div>
+    </aside>
+    <main>
+      <div id="msg">Đang tải… (lần đầu mở một kết quả mới phải dựng đồ thị, có thể mất vài phút)</div>
+      <div class="txt" hidden>
+        <div>
+          <h2>Bản cũ</h2>
+          <div id="to"></div>
+        </div>
+        <div>
+          <h2>Bản mới</h2>
+          <div id="tn"></div>
+        </div>
+      </div>
+      <div id="ref" hidden></div>
+      <div class="bar" hidden>
+        <span id="modes"></span><button id="fit">Vừa khung</button
+        ><span class="lg"><i style="background: var(--sameb); border-color: var(--same)"></i>có ở cả hai</span
+        ><span class="lg"><i style="background: var(--oldb); border-color: var(--old)"></i>chỉ bản cũ</span
+        ><span class="lg"><i style="background: var(--newb); border-color: var(--new)"></i>chỉ bản mới</span
+        ><span class="lg"><i style="border-color: var(--bad); border-width: 3px"></i>gây ra nhãn</span
+        ><span class="lg">nét đứt ≈ : SLM bảo là một</span>
+      </div>
+      <div class="g" hidden>
+        <div id="panes" style="flex: 1; display: flex; min-width: 0"></div>
+        <div id="find"></div>
+      </div>
+    </main>
+    <script>
+      let L = { items: [] },
+        D = null;
+      const $ = (i) => document.getElementById(i),
+        NS = "http://www.w3.org/2000/svg",
+        el = (t, a, p) => {
+          const e = document.createElementNS(NS, t);
+          for (const k in a) e.setAttribute(k, a[k]);
+          p && p.appendChild(e);
+          return e;
+        };
+      const canon = (s) =>
+          s
+            .normalize("NFC")
+            .replace(/[^\p{L}\p{N}\s]/gu, " ")
+            .replace(/\s+/g, " ")
+            .trim()
+            .toUpperCase() || s,
+        sh = (l) => l.replace("_CONFLICT", "");
+      let cur = -1,
+        mode = "merge",
+        views = [],
+        html = ["", ""];
+      const NOGOLD = "(không có gold)",
+        goldOf = (d) => d.gold || NOGOLD;
+      // wrong = the predicted labels are not exactly the gold label (as "accuracy" in common/evaluate.py)
+      const wrong = (d) => !!d.gold && !(d.pred.length == 1 && d.pred[0] == d.gold);
+      const names = (l) => (l && l.length ? l.map(sh).join(", ") : "(chưa có)");
+      const esc = (s) => s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
+      const docKey = (d) => d.doc || d.title;
+      const inDoc = (d) => !$("fdoc").value || docKey(d) == $("fdoc").value,
+        inGold = (d) => !$("fgold").value || goldOf(d) == $("fgold").value;
+      function options(id, all, entries, keep) {
+        const w = (x) => x.filter(wrong).length;
+        const every = entries.flatMap((e) => e[2]);
+        $(id).innerHTML = "";
+        [["", all, every], ...entries].forEach(([v, t, x]) => {
+          const o = document.createElement("option");
+          o.value = v;
+          o.textContent = `${t} (${w(x)} sai / ${x.length})`;
+          $(id).append(o);
+        });
+        $(id).value = entries.some((e) => e[0] == keep) ? keep : "";
+      }
+      function filters() {
+        const by = (xs, f) => {
+          const m = new Map();
+          xs.forEach((d) => {
+            const k = f(d);
+            m.has(k) || m.set(k, []);
+            m.get(k).push(d);
+          });
+          return m;
+        };
+        const doc = $("fdoc").value,
+          gold = $("fgold").value,
+          docs = by(L.items, docKey);
+        options(
+          "fdoc",
+          "Tất cả bài",
+          [...docs].map(([k, x]) => [k, x[0].title, x]),
+          doc,
+        );
+        options(
+          "fgold",
+          "Tất cả nhãn",
+          [...by(L.items.filter(inDoc), goldOf)].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([k, x]) => [k, sh(k), x]),
+          gold,
+        );
+      }
+      function list() {
+        const xs = L.items.map((d, i) => [d, i]).filter(([d]) => inDoc(d) && inGold(d));
+        $("list").innerHTML = "";
+        $("sum").textContent = `${xs.length} section, ${xs.filter(([d]) => wrong(d)).length} bị gán nhầm (đỏ)`;
+        xs.forEach(([d, i]) => {
+          const b = document.createElement("button"),
+            w = wrong(d);
+          b.className = "it" + (w ? " wrong" : "") + (i == cur ? " on" : "");
+          b.dataset.i = i;
+          b.innerHTML = `<b>${esc(d.section)}</b><small>${esc([d.doc, d.version].filter(Boolean).join(" "))} · ${esc(d.title)}<br>Gold: ${esc(sh(goldOf(d)))} · KGC: <span class="${w ? "bad" : "ok"}">${esc(names(d.pred))}${w ? " ✗" : ""}</span></small>`;
+          b.onclick = () => open(i);
+          $("list").append(b);
+        });
+        return xs.map((x) => x[1]);
+      }
+      const panels = (on) => {
+        document.querySelectorAll(".txt,.bar,.g").forEach((e) => (e.hidden = !on));
+        $("msg").hidden = on;
+        $("ref").hidden = true;
+      };
+      const fail = (m) => {
+        panels(false);
+        $("msg").textContent = m;
+      };
+      async function get(u) {
+        const r = await fetch(u),
+          j = await r.json();
+        if (!r.ok) throw Error(j.error);
+        return j;
+      }
+      async function open(i) {
+        cur = i;
+        document.querySelectorAll(".it").forEach((b) => b.classList.toggle("on", b.dataset.i == i));
+        try {
+          const d = await get(`/api/item?i=${i}&stamp=${L.stamp}`);
+          if (i != cur) return;
+          D = { to: {}, tn: {}, nq: [], find: [], hunks: [], ...d };
+          history.replaceState(null, "", "#i=" + i);
+          panels(true);
+          show();
+        } catch (e) {
+          fail(e.message);
+        }
+      }
+      function refilter() {
+        filters();
+        const ids = list();
+        if (!ids.length) return (cur = -1), fail("Không có section nào khớp bộ lọc");
+        open(ids.includes(cur) ? cur : ids[0]);
+      }
+      /* ---- entity -> paragraph ----
+   Words are compared in lower case without punctuation. A date (1972-05-03-X:X ...) or a quantity (1200|quân)
+   is stored in a fixed form the text does not use, so it is looked up by its numbers. */
+      const WORDNUM = { một: 1, hai: 2, ba: 3, bốn: 4, tư: 4, năm: 5, sáu: 6, bảy: 7, tám: 8, chín: 9, mười: 10 };
+      function toks(s) {
+        const o = [];
+        for (const m of s.matchAll(/\d{1,3}(?:[.,]\d{3})+(?!\d)|\d+|[\p{L}\p{M}]+/gu)) {
+          const w = m[0].normalize("NFC").toLowerCase();
+          o.push({
+            w: /^\d/.test(w) ? w.replace(/[.,]/g, "").replace(/^0+(?=\d)/, "") : w,
+            i: m.index,
+            j: m.index + m[0].length,
+          });
+        }
+        return o;
+      }
+      const isNum = (t, n) => t && (t.w == String(n) || WORDNUM[t.w] == n);
+      function runs(T, ws) {
+        const o = [];
+        if (ws.length)
+          for (let i = 0; i + ws.length <= T.length; i++)
+            if (ws.every((w, k) => T[i + k].w == w)) o.push([i, i + ws.length - 1]);
+        return o;
+      }
+      function dates(T, name) {
+        const full = [],
+          part = [];
+        for (const p of name.split("/")) {
+          const m = p.match(/^(X+|\d{1,4})-(X+|\d{1,2})-(X+|\d{1,2})(?:-|$)/);
+          if (!m) continue;
+          const [y, mo, d] = m.slice(1).map((x) => (/X/.test(x) ? 0 : +x));
+          const month = (i) => mo && isNum(T[i], mo),
+            year = (i) => T[i] && T[i].w == String(y);
+          const last = (i) => {
+            if (!y) return i;
+            return year(i + 1) ? i + 1 : T[i + 1]?.w == "năm" && year(i + 2) ? i + 2 : -1;
+          };
+          T.forEach((t, i) => {
+            if (d && mo && t.w == String(d)) {
+              const k =
+                month(i + 1) && /^\d/.test(T[i + 1].w) ? i + 1 : T[i + 1]?.w == "tháng" && month(i + 2) ? i + 2 : -1;
+              if (k > 0) {
+                const e = last(k);
+                e >= 0 ? full.push([i, e]) : part.push([i, k]);
+              }
+            }
+            if (!d && mo && T[i - 1]?.w == "tháng" && month(i)) {
+              const e = last(i);
+              e >= 0 ? full.push([i - 1, e]) : part.push([i - 1, i]);
+            }
+            if (!d && !mo && y && year(i)) full.push([i, i]);
+          });
+          if (!full.length && !part.length && y) T.forEach((t, i) => year(i) && part.push([i, i]));
+        }
+        return full.length ? [full, true] : [part, false];
+      }
+      function quantity(T, name) {
+        const [n, u] = name.split("|"),
+          us = toks(u || "").map((t) => t.w),
+          full = [],
+          part = [];
+        for (const v of n.split(/[\/~]/)) {
+          if (!/^\d/.test(v)) continue;
+          const w = toks(v).map((t) => t.w);
+          T.forEach((t, i) => {
+            if (!(w.length == 1 ? isNum(t, +w[0]) : w.every((x, k) => T[i + k]?.w == x))) return;
+            const e = i + w.length - 1;
+            let k = us.length ? T.slice(e + 1, e + 7).findIndex((x) => us.includes(x.w)) : 0;
+            if (k >= 0) {
+              let z = us.length ? e + 1 + k : e;
+              while (us.includes(T[z + 1]?.w)) z++;
+              full.push([i, z]);
+            } else if (+w[0] > 9) part.push([i, e]);
+          });
+        }
+        return full.length ? [full, true] : [part, false];
+      }
+      /* [ranges of characters, exact?] of a name in a text; not exact: only the longest part of the name is there */
+      function locate(text, name) {
+        const T = toks(text),
+          ws = toks(name).map((t) => t.w);
+        let r = runs(T, ws),
+          exact = true;
+        if (!r.length && /^(X+|\d{1,4})-(X+|\d{1,2})-(X+|\d{1,2})/.test(name)) [r, exact] = dates(T, name);
+        else if (!r.length && /^\d[\d./~]*\|/.test(name)) [r, exact] = quantity(T, name);
+        else if (!r.length) {
+          exact = false;
+          for (let n = ws.length - 1; n >= Math.max(2, Math.ceil(ws.length * 0.4)) && !r.length; n--)
+            for (let i = 0; i + n <= ws.length; i++) r.push(...runs(T, ws.slice(i, i + n)));
+        }
+        return [r.map(([a, b]) => [T[a].i, T[b].j]), exact];
+      }
+      function paint(box, name) {
+        let count = 0,
+          exact = true;
+        const ps = [...box.querySelectorAll("p:not(.none)")]
+          .map((p) => [p, ...locate(p.textContent, name)])
+          .filter((x) => x[1].length);
+        if (ps.some((x) => x[2])) ps.splice(0, ps.length, ...ps.filter((x) => x[2]));
+        else exact = false;
+        for (const [p, rs] of ps) {
+          count += rs.length;
+          const w = document.createTreeWalker(p, NodeFilter.SHOW_TEXT),
+            N = [];
+          let at = 0;
+          while (w.nextNode()) {
+            N.push([w.currentNode, at]);
+            at += w.currentNode.length;
+          }
+          for (const [node, o] of N) {
+            const cuts = rs
+              .map(([a, b]) => [Math.max(a - o, 0), Math.min(b - o, node.length)])
+              .filter(([a, b]) => a < b)
+              .sort((x, y) => y[0] - x[0]);
+            let end = Infinity;
+            for (const [a, b0] of cuts) {
+              const b = Math.min(b0, end);
+              if (a >= b) continue;
+              const g = document.createRange();
+              g.setStart(node, a);
+              g.setEnd(node, b);
+              const m = document.createElement("mark");
+              if (!exact) m.className = "part";
+              g.surroundContents(m);
+              end = a;
+            }
+          }
+        }
+        return [count, exact];
+      }
+      function reference(ns) {
+        [$("to").innerHTML, $("tn").innerHTML] = html;
+        $("ref").hidden = !ns;
+        if (!ns) return;
+        const out = ns.map(
+          (n) =>
+            `<div><b>${esc(n)}</b>: ` +
+            [
+              ["to", "bản cũ", D.old_text],
+              ["tn", "bản mới", D.new_text],
+            ]
+              .map(([id, t, full]) => {
+                const [c, e] = paint($(id), n);
+                if (c) return `${t} ${e ? c + " chỗ" : `<span class="bad">chỉ khớp một phần (${c} chỗ)</span>`}`;
+                const [r, x] = full ? locate(full, n) : [[], 0];
+                if (r.length && x) {
+                  const [a, b] = r[0];
+                  return `${t} nằm ở câu không đổi: “…${esc(full.slice(Math.max(0, a - 60), a))}<mark>${esc(full.slice(a, b))}</mark>${esc(full.slice(b, b + 60))}…”`;
+                }
+                return `${t} <span class="bad">không có nguyên văn</span>`;
+              })
+              .join(" · ") +
+            "</div>",
+        );
+        $("ref").innerHTML = out.join("");
+        ["to", "tn"].forEach((id) => {
+          const m = $(id).querySelector("mark"),
+            c = $(id).parentElement;
+          if (m) c.scrollTop += m.getBoundingClientRect().top - c.getBoundingClientRect().top - c.clientHeight / 3;
+        });
+      }
+      function pick(ns) {
+        views.forEach((w) => w.hl(ns && ns.map(canon)));
+        reference(ns);
+      }
+      function diff(a, b) {
+        const A = a.split(/(\s+)/),
+          B = b.split(/(\s+)/),
+          n = A.length,
+          m = B.length;
+        if (n * m > 4e6) return [esc(a), esc(b)];
+        const L = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+        for (let i = n; i--; )
+          for (let j = m; j--; ) L[i][j] = A[i] == B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+        let i = 0,
+          j = 0,
+          x = "",
+          y = "";
+        while (i < n || j < m) {
+          if (i < n && j < m && A[i] == B[j]) {
+            x += esc(A[i++]);
+            y += esc(B[j++]);
+          } else if (j >= m || (i < n && L[i + 1][j] >= L[i][j + 1])) x += `<del>${esc(A[i++])}</del>`;
+          else y += `<ins>${esc(B[j++])}</ins>`;
+        }
+        return [x, y];
+      }
+      function graph(d, which) {
+        const N = new Map(),
+          E = new Map(),
+          O = new Set(),
+          W = new Set();
+        const all = (k, s) => Object.keys(s).forEach((x) => k.add(canon(x)));
+        all(O, d.to);
+        all(W, d.tn);
+        const hot = new Set();
+        d.find.forEach((f) => {
+          [f.old, f.new].forEach((x) => x && hot.add(canon(x)));
+        });
+        const add = (x, t) => {
+          const k = canon(x);
+          if (!N.has(k))
+            N.set(k, {
+              k,
+              name: x,
+              type: t[x] || "",
+              side: O.has(k) && W.has(k) ? "same" : O.has(k) ? "old" : "new",
+              hot: hot.has(k),
+            });
+          return k;
+        };
+        for (const [s, T, Es] of [
+          ["old", d.to, d.old],
+          ["new", d.tn, d.new],
+        ]) {
+          if (which != "merge" && which != s) continue;
+          Object.keys(T).forEach((x) => add(x, T));
+          Es.forEach(([a, r, b, q]) => {
+            const x = add(a, T),
+              y = add(b, T),
+              k = x + "|" + y + "|" + canon(r),
+              e = E.get(k);
+            if (e) e.side = "same";
+            else E.set(k, { a: x, b: y, r: r + q, side: s });
+          });
+        }
+        if (which == "merge")
+          d.nq.forEach(([a, b, s, y]) => {
+            if (y) {
+              const x = canon(a),
+                z = canon(b);
+              N.has(x) && N.has(z) && E.set("~" + x + z, { a: x, b: z, r: "≈", side: "slm" });
+            }
+          });
+        // a time / place that is only a qualifier has no edge of its own: hide it, it is written on the edge
+        const used = new Set();
+        E.forEach((e) => {
+          used.add(e.a);
+          used.add(e.b);
+        });
+        return { N: [...N.values()].filter((n) => used.has(n.k) || n.hot), E: [...E.values()] };
+      }
+      const wrap = (s, w) => {
+        const o = [];
+        let l = "";
+        s.split(" ").forEach((x) => {
+          if ((l + " " + x).length > w && l) {
+            o.push(l);
+            l = x;
+          } else l = l ? l + " " + x : x;
+        });
+        o.push(l);
+        return o.length > 4 ? [...o.slice(0, 3), o[3] + " …"] : o;
+      };
+      function layout(G) {
+        const M = new Map(G.N.map((n) => [n.k, n])),
+          n = G.N.length;
+        let sd = 7;
+        const rnd = () => (sd = (sd * 16807) % 2147483647) / 2147483647;
+        const deg = new Map();
+        G.E.forEach((e) => {
+          deg.set(e.a, (deg.get(e.a) || 0) + 1);
+          deg.set(e.b, (deg.get(e.b) || 0) + 1);
+        });
+        G.N.forEach((v, i) => {
+          v.l = wrap(v.name, 24);
+          v.w = Math.max(60, Math.max(...v.l.map((x) => x.length)) * 6.6 + 18);
+          v.h = v.l.length * 14 + 12;
+          const a = i * 2.4,
+            r = 60 * Math.sqrt(i + 1);
+          v.x = r * Math.cos(a) * 1.5 + rnd() * 10 + (v.side == "old" ? -250 : v.side == "new" ? 250 : 0);
+          v.y = r * Math.sin(a);
+        });
+        for (let t = 0; t < 420; t++) {
+          const c = 1 - t / 420;
+          G.N.forEach((v) => {
+            v.dx = -v.x * 0.006;
+            v.dy = -v.y * 0.012;
+          });
+          for (let i = 0; i < n; i++)
+            for (let j = i + 1; j < n; j++) {
+              const a = G.N[i],
+                b = G.N[j],
+                dx = b.x - a.x || 0.1,
+                dy = b.y - a.y || 0.1,
+                q = dx * dx + dy * dy + 1,
+                f = 26000 / q,
+                s = Math.sqrt(q);
+              a.dx -= (dx / s) * f;
+              a.dy -= (dy / s) * f;
+              b.dx += (dx / s) * f;
+              b.dy += (dy / s) * f;
+              const ox = (a.w + b.w) / 2 + 22 - Math.abs(dx),
+                oy = (a.h + b.h) / 2 + 20 - Math.abs(dy);
+              if (ox > 0 && oy > 0) {
+                if (ox < oy * 1.6) {
+                  const p = Math.sign(dx) * ox * 0.35;
+                  a.dx -= p;
+                  b.dx += p;
+                } else {
+                  const p = Math.sign(dy) * oy * 0.5;
+                  a.dy -= p;
+                  b.dy += p;
+                }
+              }
+            }
+          G.E.forEach((e) => {
+            const a = M.get(e.a),
+              b = M.get(e.b);
+            if (!a || !b || a == b) return;
+            const dx = b.x - a.x,
+              dy = b.y - a.y,
+              s = Math.hypot(dx, dy) || 1,
+              f = (s - 215) * 0.035;
+            a.dx += (dx / s) * f;
+            a.dy += (dy / s) * f;
+            b.dx -= (dx / s) * f;
+            b.dy -= (dy / s) * f;
+          });
+          G.N.forEach((v) => {
+            const m = Math.hypot(v.dx, v.dy) || 1,
+              k = Math.min(m, 45 * c + 3) / m;
+            v.x += v.dx * k;
+            v.y += v.dy * k;
+          });
+        }
+        for (let t = 0; t < 120; t++)
+          for (let i = 0; i < n; i++)
+            for (let j = i + 1; j < n; j++) {
+              const a = G.N[i],
+                b = G.N[j],
+                dx = b.x - a.x,
+                dy = b.y - a.y,
+                ox = (a.w + b.w) / 2 + 16 - Math.abs(dx),
+                oy = (a.h + b.h) / 2 + 14 - Math.abs(dy);
+              if (ox > 0 && oy > 0) {
+                if (ox < oy) {
+                  const p = ((dx < 0 ? -1 : 1) * ox) / 2;
+                  a.x -= p;
+                  b.x += p;
+                } else {
+                  const p = ((dy < 0 ? -1 : 1) * oy) / 2;
+                  a.y -= p;
+                  b.y += p;
+                }
+              }
+            }
+        return M;
+      }
+      function view(which, title) {
+        const p = document.createElement("div");
+        p.className = "pane";
+        p.innerHTML = title ? `<span>${title}</span>` : "";
+        $("panes").append(p);
+        const s = el("svg", {}, p),
+          df = el("defs", {}, s);
+        ["old", "new", "same", "bad"].forEach((c) => {
+          const m = el(
+            "marker",
+            {
+              id: `m${which}${c}`,
+              viewBox: "0 0 8 8",
+              refX: 7,
+              refY: 4,
+              markerWidth: 7,
+              markerHeight: 7,
+              orient: "auto",
+            },
+            df,
+          );
+          el("path", { d: "M0 0L8 4L0 8z", style: `fill:var(--${c})` }, m);
+        });
+        const g = el("g", {}, s),
+          G = graph(D, which),
+          M = layout(G);
+        const pairs = {};
+        G.E.forEach((e) => {
+          const k = [e.a, e.b].sort().join("|");
+          e.i = pairs[k] = (pairs[k] ?? -1) + 1;
+        });
+        G.E = G.E.filter((e) => M.get(e.a) && M.get(e.b) && e.a != e.b);
+        G.E.forEach((e) => {
+          const c = e.side == "slm" ? "same" : e.side;
+          e.p = el(
+            "path",
+            {
+              fill: "none",
+              style: `stroke:var(--${c});stroke-width:1.5${e.side == "slm" ? ";stroke-dasharray:5 4" : ""}`,
+            },
+            g,
+          );
+          if (e.side != "slm") e.p.setAttribute("marker-end", `url(#m${which}${c})`);
+          e.t = el("text", { class: "el", "text-anchor": "middle" }, g);
+          const f = e.r.replace(/\s+/g, " ");
+          e.t.textContent = f.length > 42 ? f.slice(0, 40) + "…" : f;
+          el("title", {}, e.p).textContent = f;
+        });
+        G.N.forEach((v) => {
+          v.g = el("g", { class: "n" }, g);
+          el(
+            "rect",
+            {
+              x: -v.w / 2,
+              y: -v.h / 2,
+              width: v.w,
+              height: v.h,
+              rx: 6,
+              style: `fill:var(--${v.side}b);stroke:var(--${v.hot ? "bad" : v.side});stroke-width:${v.hot ? 3 : 1.5}`,
+            },
+            v.g,
+          );
+          v.l.forEach(
+            (l, i) => (el("text", { "text-anchor": "middle", y: -v.h / 2 + 17 + i * 14 }, v.g).textContent = l),
+          );
+          el("title", {}, v.g).textContent = v.name + (v.type ? "  [" + v.type + "]" : "");
+        });
+        const box = (v, dx, dy) => {
+          const k = Math.min((v.w / 2 + 3) / (Math.abs(dx) || 1e-6), (v.h / 2 + 3) / (Math.abs(dy) || 1e-6));
+          return [v.x + dx * k, v.y + dy * k];
+        };
+        function draw() {
+          G.N.forEach((v) => v.g.setAttribute("transform", `translate(${v.x},${v.y})`));
+          G.E.forEach((e) => {
+            const a = M.get(e.a),
+              b = M.get(e.b),
+              dx = b.x - a.x,
+              dy = b.y - a.y,
+              L = Math.hypot(dx, dy) || 1,
+              o = (e.i % 2 ? -1 : 1) * Math.ceil(e.i / 2) * 26 * (e.a < e.b ? 1 : -1),
+              cx = (a.x + b.x) / 2 - (dy / L) * o * 2,
+              cy = (a.y + b.y) / 2 + (dx / L) * o * 2,
+              [x1, y1] = box(a, cx - a.x, cy - a.y),
+              [x2, y2] = box(b, cx - b.x, cy - b.y);
+            e.p.setAttribute("d", `M${x1} ${y1}Q${cx} ${cy} ${x2} ${y2}`);
+            e.t.setAttribute("x", (x1 + 2 * cx + x2) / 4);
+            e.t.setAttribute("y", (y1 + 2 * cy + y2) / 4 - 3);
+          });
+        }
+        let T = [0, 0, 1];
+        const ap = () => g.setAttribute("transform", `translate(${T[0]},${T[1]}) scale(${T[2]})`);
+        function fit() {
+          if (!G.N.length) return;
+          const x0 = Math.min(...G.N.map((v) => v.x - v.w / 2)),
+            x1 = Math.max(...G.N.map((v) => v.x + v.w / 2)),
+            y0 = Math.min(...G.N.map((v) => v.y - v.h / 2)),
+            y1 = Math.max(...G.N.map((v) => v.y + v.h / 2)),
+            r = s.getBoundingClientRect(),
+            k = Math.min(1.3, (r.width - 40) / (x1 - x0), (r.height - 60) / (y1 - y0));
+          T = [r.width / 2 - ((x0 + x1) / 2) * k, r.height / 2 + 10 - ((y0 + y1) / 2) * k, k];
+          ap();
+        }
+        s.addEventListener(
+          "wheel",
+          (ev) => {
+            ev.preventDefault();
+            const r = s.getBoundingClientRect(),
+              x = ev.clientX - r.left,
+              y = ev.clientY - r.top,
+              k = Math.exp(-ev.deltaY * 0.0012),
+              z = Math.min(4, Math.max(0.08, T[2] * k)),
+              q = z / T[2];
+            T = [x - (x - T[0]) * q, y - (y - T[1]) * q, z];
+            ap();
+          },
+          { passive: false },
+        );
+        let dr = null;
+        s.addEventListener("pointerdown", (ev) => {
+          const v = G.N.find((v) => v.g.contains(ev.target));
+          dr = { v, x: ev.clientX, y: ev.clientY, m: 0 };
+          s.setPointerCapture(ev.pointerId);
+        });
+        s.addEventListener("pointermove", (ev) => {
+          if (!dr) return;
+          const dx = ev.clientX - dr.x,
+            dy = ev.clientY - dr.y;
+          dr.x = ev.clientX;
+          dr.y = ev.clientY;
+          dr.m += Math.abs(dx) + Math.abs(dy);
+          if (dr.v) {
+            dr.v.x += dx / T[2];
+            dr.v.y += dy / T[2];
+            draw();
+          } else {
+            T[0] += dx;
+            T[1] += dy;
+            ap();
+          }
+        });
+        s.addEventListener("pointerup", () => {
+          if (dr && dr.m < 4) pick(dr.v ? [dr.v.name] : null);
+          dr = null;
+        });
+        s.addEventListener("pointercancel", () => (dr = null));
+        function hl(ks) {
+          const on = ks && ks.filter((k) => M.has(k));
+          const nb = new Set(on || []);
+          if (on)
+            G.E.forEach((e) => {
+              if (on.includes(e.a)) nb.add(e.b);
+              if (on.includes(e.b)) nb.add(e.a);
+            });
+          const act = on && on.length;
+          G.N.forEach((v) => v.g.classList.toggle("dim", !!act && !nb.has(v.k)));
+          G.E.forEach((e) => {
+            const d = !!act && !on.includes(e.a) && !on.includes(e.b);
+            e.p.classList.toggle("dim", d);
+            e.t.classList.toggle("dim", d);
+          });
+        }
+        draw();
+        return { fit, hl };
+      }
+      function show() {
+        const d = D;
+        let a = "",
+          b = "";
+        d.hunks.forEach((h) => {
+          const [x, y] = diff(h.old, h.new);
+          a += x ? `<p>${x}</p>` : `<p class="none"><i>(không có)</i></p>`;
+          b += y ? `<p>${y}</p>` : `<p class="none"><i>(đã xóa)</i></p>`;
+        });
+        html = [a, b];
+        reference(null);
+        $("panes").innerHTML = "";
+        views = mode == "merge" ? [view("merge", "")] : [view("old", "Đồ thị bản cũ"), view("new", "Đồ thị bản mới")];
+        views.forEach((v) => v.fit());
+        $("find").innerHTML =
+          `<h2>Gold: ${esc(sh(goldOf(d)))}<br>KGC: <span class="${wrong(d) ? "bad" : "ok"}">${esc(names(d.pred))}</span>${d.wikistar ? " · WikiSTAR: " + esc(names(d.wikistar)) : ""}</h2><h2>${d.find.length} phát hiện của KGC</h2>`;
+        d.find.forEach((f) => {
+          const b = document.createElement("button");
+          b.innerHTML = `<b>${f.label ? sh(f.label) : "(không nhãn)"}</b> <small>${f.rule}</small><br>${esc(f.old || "")}${f.new ? " → " + esc(f.new) : " → (mất)"}`;
+          b.onclick = () => {
+            const ks = [f.old, f.new].filter(Boolean).flatMap((x) =>
+              x.includes(" — ")
+                ? [
+                    x.split(" — ")[0],
+                    x
+                      .split(" — ")
+                      .pop()
+                      .replace(/ \((time|location):.*$/, ""),
+                  ]
+                : [x],
+            );
+            pick([...new Set(ks)]);
+          };
+          $("find").append(b);
+        });
+        $("modes").innerHTML = "";
+        [
+          ["merge", "Gộp hai bản"],
+          ["side", "Hai bản cạnh nhau"],
+        ].forEach(([m, t]) => {
+          const b = document.createElement("button");
+          b.textContent = t;
+          b.className = m == mode ? "on" : "";
+          b.style.marginRight = "6px";
+          b.onclick = () => {
+            mode = m;
+            show();
+          };
+          $("modes").append(b);
+        });
+      }
+      $("fdoc").onchange = $("fgold").onchange = refilter;
+      $("fit").onclick = () => views.forEach((v) => v.fit());
+      addEventListener("resize", () => views.forEach((v) => v.fit()));
+      get("/api/list")
+        .then((l) => {
+          L = l;
+          const w = [];
+          if (l.missing) w.push(`${l.missing} câu trả lời không có trong cache`);
+          if (l.differ) w.push(`${l.differ} nhãn khác kết quả đã lưu`);
+          if (w.length) {
+            $("warn").hidden = false;
+            $("warn").textContent =
+              "Đồ thị có thể không đúng với lần chạy: " + w.join(", ") + ". Code hiện tại có thể khác code lúc chạy.";
+          }
+          document.querySelector("h1").title = l.file;
+          const i = +(location.hash.match(/i=(\d+)/) || [])[1];
+          if (i < l.items.length) cur = i;
+          refilter();
+        })
+        .catch((e) => fail(e.message));
+    </script>
+  </body>
+</html>
