@@ -31,6 +31,8 @@ from collections import Counter, defaultdict
 
 import unicodedata
 
+from .values import parse_value, strip_alt
+
 _CITE = re.compile(r"\[\^\d+\]")
 _PUNCT = re.compile(r"[^\w\s]|_", flags=re.UNICODE)
 
@@ -99,14 +101,10 @@ def type_definitions() -> str:
     return "\n".join(f"  {t.lower()} = {defs[t + '_CONFLICT']}" for t in CONFLICT_TYPES)
 
 
-def build_prompt(title: str, section: str, text: str, context: str | None = None) -> str:
-    prompt = EXTRACT_PROMPT.format(title=title, section=section, text=text, types=type_definitions(),
-                                   entity_types=", ".join(ENTITY_TYPES), value_rule=VALUE_RULE,
-                                   t=TUPLE, r=RECORD, c=COMPLETE)
-    if context:
-        from .prompts import INFOBOX_CONTEXT
-        prompt = prompt.replace("-Real data-\n", "-Real data-\n" + INFOBOX_CONTEXT.format(context=context), 1)
-    return prompt
+def build_prompt(title: str, section: str, text: str) -> str:
+    return EXTRACT_PROMPT.format(title=title, section=section, text=text, types=type_definitions(),
+                                 entity_types=", ".join(ENTITY_TYPES), value_rule=VALUE_RULE,
+                                 t=TUPLE, r=RECORD, c=COMPLETE)
 
 
 # --------------------------------------------------------------------------- #
@@ -142,8 +140,12 @@ def parse_records(response: str) -> tuple[list[dict], list[dict]]:
 # --------------------------------------------------------------------------- #
 def _new_edge() -> dict:
     """items: every statement on the edge as (source node, relation); origins: the
-    hunks (indexes of the sentence diff) each statement was extracted from."""
-    return {"description": set(), "keywords": set(), "sections": set(), "items": set(), "origins": {}}
+    hunks (indexes of the sentence diff) each statement was extracted from; quals:
+    the (time node, location node) each statement was stated with, None for a
+    qualifier not stated (one statement may be stated several times: an attack on
+    two dates)."""
+    return {"description": set(), "keywords": set(), "sections": set(), "items": set(), "origins": {},
+            "quals": {}}
 
 
 class EntityGraph:
@@ -161,7 +163,16 @@ class EntityGraph:
 
     @staticmethod
     def key(ent: dict) -> str:
-        """The normalized name (canon_name): the same name is the same node."""
+        """The normalized name (canon_name): the same name is the same node. A
+        quantity with a number is known by its value instead ("1200" + its unit
+        words), so that one number written two ways is one node: "1.200 quân",
+        "1,200 quân" and "1200 quân" -> "1200 QUÂN" (canon_name alone would
+        give "1 200 QUÂN" / "1200 QUÂN"). The unit words are not interpreted:
+        "1200 lính" stays another node, compared later (graph diff)."""
+        v = parse_value(ent.get("value"))
+        if v and v[0] == "number":
+            num = strip_alt(str(ent["value"]).partition("|")[0].strip())   # "1500~1.5" -> "1500"
+            return f"{num} {canon_name(v[2] or '')}".strip()
         return canon_name(ent["name"])
 
     def _origin(self, k: str, origin) -> None:
@@ -205,6 +216,8 @@ class EntityGraph:
                 e["items"].add((a, r["description"]))
                 if origin is not None:
                     e["origins"].setdefault((a, r["description"]), set()).update(origin)
+                q = tuple(local.get(canon_name(r[f])) if r.get(f) else None for f in ("time", "location"))
+                e["quals"].setdefault((a, r["description"]), set()).add(q)
             if r["keywords"]:
                 e["keywords"].add(r["keywords"])
             e["sections"].add(section)
@@ -232,6 +245,9 @@ class EntityGraph:
             m["items"] |= {(mapping.get(src, src), rel) for src, rel in e["items"]}
             for (src, rel), o in e.get("origins", {}).items():
                 m["origins"].setdefault((mapping.get(src, src), rel), set()).update(o)
+            for (src, rel), qs in e.get("quals", {}).items():
+                m["quals"].setdefault((mapping.get(src, src), rel), set()).update(
+                    tuple(mapping.get(x, x) if x else None for x in q) for q in qs)
         return g
 
     def node_type(self, node: str | None) -> str | None:

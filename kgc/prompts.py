@@ -4,16 +4,39 @@ FACT_TYPES = ("TIME", "PERSON", "LOCATION", "QUANTITY", "EVENT", "OTHER")
 
 # Fact types are the label categories of the taxonomy (common/labels.py):
 # no hand-written type glosses. {types} is filled by type_definitions().
-DATE_RULE = """- A date or a time of day (as subject or object) is always written in the fixed form
-  YYYY-MM-DD-hh:mm SEASON PART (month, day, hour and minute with two digits), every part the text does not state
-  as X. Not as the text writes it.
-  SEASON: SPRING, SUMMER, AUTUMN or WINTER, or two adjacent seasons joined by "-" for a transition (SPRING-SUMMER).
-  PART of the day: MORNING, NOON, AFTERNOON, EVENING or NIGHT.
-  Examples: "1907-X-X-X:X X X" (1907), "1907-12-X-X:X X X" (December 1907), "1907-12-12-17:20 X X" (17:20 on 12
-  December 1907), "1907-X-X-X:X SPRING-SUMMER X" (spring-summer of 1907), "1907-12-12-X:X X NIGHT" (the night of 12
-  December 1907), "X-X-X-X:X X MORNING" (one morning).
-- Write only what the text itself states: no season from the month, no part of the day from the hour, no year or
-  date from elsewhere. Not stated -> X."""
+DATE_RULE = """- A date (as subject, object or time) is written in the fixed form YYYY-MM-DD-hh:mm SEASON PART MOD, two digits
+  for month, day, hour and minute, X for every part the text does not state (no season from the month, no part of
+  the day from the hour, no year or date from elsewhere).
+  SEASON: SPRING, SUMMER, AUTUMN, WINTER, DRY, RAINY, or two adjacent ones in time order ("đông xuân" -> WINTER-SPRING).
+  PART: MORNING, NOON, AFTERNOON, EVENING, NIGHT. MOD: EARLY, MID, LATE (đầu, giữa, cuối; thượng, trung, hạ tuần).
+  A period: START/END. A short year in full ("1946–47" -> 1947).
+  Examples: "1907-X-X-X:X X X X" (1907), "1907-12-12-17:20 X X X" (17:20, 12/12/1907), "1972-12-18-X:X X NIGHT X"
+  (the night of 18/12/1972), "1967-X-X-X:X X X LATE" (late 1967), "1967-X-X-X:X WINTER X X/1968-X-X-X:X SPRING X X"
+  (winter-spring 1967-1968)."""
+
+# --label kg: a quantity in a fixed form too, NUMBER|UNIT, so that one number written
+# with other separators ("1.200" / "1,200" / "1200") is one value and its unit is
+# a field of its own. Code reads it (kgc/values.py quantity_form).
+QUANTITY_RULE = """
+- A QUANTITY is written NUMBER|UNIT; UNIT = its other words (what is counted or measured, "about"...), in the
+  text's language. A range: LOW/HIGH|UNIT.
+  Counted one by one, never a fraction (people, soldiers, weapons, vehicles, ships, aircraft): NUMBER in plain
+  digits, no "." or ",", number words turned into digits: "1.200 quân" -> "1200|quân", "hai vạn quân" ->
+  "20000|quân", "khoảng 1.200 quân" -> "1200|khoảng quân".
+  Any other unit: NUMBER exactly as written: "2,5 km" -> "2,5|km", "1.500 tấn" -> "1.500|tấn".
+- A name holding a number (a division, a hill, a road) is not a quantity."""
+
+# --label kg: when and where the action of a fact took place, as two fields of the
+# fact (qualifiers of the relation), "X" when the sentence does not say.
+QUALIFIER_RULE = """- time, location = when and where the action of the relation took place, if the sentence says so; else "X".
+  "Đêm 15/5/1972, Sư đoàn 5 tấn công An Lộc" -> ("Sư đoàn 5", "attacked", "An Lộc", time "1972-05-15-X:X X NIGHT X");
+  "Việt Minh tấn công Pháp ở Hà Nội" -> ("Việt Minh", "attacked", "Pháp", location "Hà Nội").
+  Test: if the fact is still complete without the date or place, it is time / location; if not ("born on", "took
+  place on", "stationed at", "captured" a place), it is the object and time / location are "X".
+- An event without a name of its own (an attack, a clash) is the relation, with its time and location; type
+  EVENT only for an event with a name of its own (a named battle, campaign or offensive)."""
+
+FORM_RULES = QUALIFIER_RULE + "\n" + DATE_RULE + QUANTITY_RULE      # --label kg extraction (facts, split, joint)
 
 # --label llm only: its fact pairs of an edit keep a value and a time.
 VALUE_RULES = DATE_RULE + """
@@ -22,19 +45,25 @@ VALUE_RULES = DATE_RULE + """
   null for dates (the object is already in its fixed form), names and other text, also when a name contains a number.
 - time = when the claim holds, in the same date form YYYY-MM-DD-hh:mm, or null."""
 
+FACT_JSON = '''{{"subject": "...", "subject_type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER", "relation": "...", "object": "...", "object_type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER", "time": "... or X", "location": "... or X"}}'''
+
+# The field rules shared by every fact extraction prompt ({types}: type_definitions(short=True)).
+FIELD_RULES = """- subject_type, object_type = what each entity is: type T when a T_CONFLICT would alter it.
+{types}
+  OTHER = anything else.
+- subject = the entity or event the detail is about, named fully (not "the event"); object = the detail itself.
+  Both in the text's language, names copied as written; dates and quantities in the fixed forms below.
+- relation = a short English verb phrase ("attacked", "commanded by", "took place on", "did not capture"), whatever
+  the text's language, keeping its exact meaning: a negation, a modality or a direction stays in it."""
+
 EXTRACT_PROMPT = """You extract atomic factual claims from one unit of the Wikipedia article "{title}" (section "{section}"). The unit is a {kind}.
 
 Return only JSON of the form:
-{{"facts": [{{"subject": "...", "subject_type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER", "relation": "...", "object": "...", "object_type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER"}}]}}
+{{"facts": [""" + FACT_JSON + """]}}
 
 Rules:
 - One fact per checkable detail: subject -- relation -> object.
-- subject_type and object_type = what each entity is. An entity has type T when a T_CONFLICT would alter it:
-{types}
-  OTHER = anything else.
-- subject = the entity or event the detail is about, named fully (the full name of the event, not "the event"), in the unit's language.
-- relation = how the subject relates to the object, as a short verb phrase in English (e.g. "attacked", "commanded by", "took place on", "did not capture"), whatever the language of the text. Keep its meaning exactly: a negation, a modality or a change of direction stays in the relation.
-- object = the detail itself. Copy names and numbers exactly as written (a date: in the fixed form below). Keep the unit's language.
+""" + FIELD_RULES + """
 {date_rule}
 - Ignore citation markers such as [^3].
 
@@ -111,11 +140,15 @@ KG_CLAIM_TEMPLATE = """Claim {id} ({type}; {kind}):
 """
 
 
-def type_definitions() -> str:
-    """The conflict categories of the taxonomy, as fact types."""
+def type_definitions(short: bool = False) -> str:
+    """The conflict categories of the taxonomy, as fact types. ``short`` (fact
+    extraction, which sees one revision): each definition up to its comparison
+    clause ("... in the current revision so that it contradicts ..."), the rest
+    of the taxonomy text unchanged."""
     from common.labels import CONFLICT_TYPES, label_definitions
     defs = label_definitions()
-    return "\n".join(f"  {t} = {defs[t + '_CONFLICT']}" for t in CONFLICT_TYPES)
+    cut = (lambda d: d.split(" in the current revision")[0].rstrip(" .")) if short else (lambda d: d)
+    return "\n".join(f"  {t} = {cut(defs[t + '_CONFLICT'])}" for t in CONFLICT_TYPES)
 
 
 # ---- --label kg: yes/no meaning checks of the graph diff (kgc/graphdiff.py) ----
@@ -126,7 +159,8 @@ def type_definitions() -> str:
 NONE_TEXT = "(not found)"
 DELETED_TEXT = "(the sentence was deleted)"
 MEANING_REMINDER = ("A different number, date, place or person is a different meaning, "
-                    "even when only one word or digit differs.")
+                    "even when only one digit or one name differs; the same number written another way "
+                    "or a synonym is the same meaning.")
 
 SAME_ENTITY_PROMPT = """Two revisions of the section "{section}" of the Wikipedia article "{title}" name an entity.
 
@@ -136,6 +170,17 @@ REVISED sentence: "{new_text}"
 REVISED name: "{new}"
 
 Do the two names refer to the same entity, only worded differently (an added or dropped word, a synonym, a short or a full form)? """ + MEANING_REMINDER + """ Answer only yes or no."""
+
+# A place compared with a place (a LOCATION put in another's place, or the
+# location of the same fact): one place inside the other is compatible.
+SAME_PLACE_PROMPT = """Two revisions of the section "{section}" of the Wikipedia article "{title}" name a place.
+
+ORIGINAL sentence: "{old_text}"
+ORIGINAL place: "{old}"
+REVISED sentence: "{new_text}"
+REVISED place: "{new}"
+
+Do the two names refer to the same place (worded differently, or one place inside the other, such as a town and its province)? A different place is a different meaning, even when only one name differs. Answer only yes or no."""
 
 SAME_RELATION_PROMPT = """Two revisions of the section "{section}" of the Wikipedia article "{title}" relate the same two entities.
 
@@ -161,23 +206,17 @@ Does the REVISED text still state these facts (worded the same or differently)? 
 # in the same answer, so that the two small graphs name the same things the same
 # way. The LM does not compare or label: it lists what each text states.
 
-JOINT_EXTRACT_PROMPT = """You extract atomic factual claims from an edit of the Wikipedia article "{title}" (section "{section}"). The same passage is given twice: as it was (ORIGINAL) and as it is now (REVISED). Only the sentences that differ are given; CONTEXT sentences around them are unchanged and only help to understand the passage.
+JOINT_EXTRACT_PROMPT = """You extract atomic factual claims from an edit of the Wikipedia article "{title}" (section "{section}"). The same passage is given twice: as it was (ORIGINAL) and as it is now (REVISED). Only the sentences that differ are given.
 
 Return only JSON of the form:
 {{"old": [facts of ORIGINAL], "new": [facts of REVISED]}}
-with each fact {{"subject": "...", "subject_type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER", "relation": "...", "object": "...", "object_type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER"}}
+with each fact """ + FACT_JSON + """
 
 Rules:
 - List the facts of each text on its own side, every checkable detail, also the details the two texts share. Do not compare the texts and do not leave out a fact because the other side states it too.
-- Consistent names: when both texts refer to the same entity or event, write its subject / object name identically on both sides (its fullest form). When both texts state a relation with the same meaning, write the same English relation on both sides. Everything a text states differently is kept as that text states it: another date (in the fixed form), number, name or place in the object; a negation or another action in the relation.
-- Do not extract facts from the CONTEXT sentences.
-- One fact per checkable detail: subject -- relation -> object.
-- subject_type and object_type = what each entity is. An entity has type T when a T_CONFLICT would alter it:
-{types}
-  OTHER = anything else.
-- subject = the entity or event the detail is about, named fully (the full name of the event, not "the event"), in the text's language.
-- relation = how the subject relates to the object, as a short verb phrase in English (e.g. "attacked", "commanded by", "took place on", "did not capture"), whatever the language of the text. Keep its meaning exactly: a negation, a modality or a change of direction stays in the relation.
-- object = the detail itself. Copy names and numbers exactly as written (a date: in the fixed form below). Keep the text's language.
+- Consistent names: when both texts refer to the same entity or event, write its subject / object name identically on both sides (its fullest form). When both texts state a relation with the same meaning, write the same English relation on both sides. Everything a text states differently is kept as that text states it.
+- One fact per checkable detail: subject -- relation -> object. CONTEXT sentences only help to understand the passage: no facts from them.
+""" + FIELD_RULES + """
 {date_rule}
 - Ignore citation markers such as [^3].
 - A side that is "(none)" has no facts: [].
@@ -186,22 +225,16 @@ Rules:
 """
 
 # --edit-scope split (default): each side of an edit in its own call. The call sees
-# one text only (its changed sentences, its own context, its own infobox): nothing
+# one text only (its changed sentences and its own context): nothing
 # of the other revision can leak into its facts.
-SIDE_EXTRACT_PROMPT = """You extract atomic factual claims from passages of the Wikipedia article "{title}" (section "{section}"). CONTEXT sentences around each passage only help to understand it.
+SIDE_EXTRACT_PROMPT = """You extract atomic factual claims from passages of the Wikipedia article "{title}" (section "{section}").
 
 Return only JSON of the form:
-{{"facts": [{{"subject": "...", "subject_type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER", "relation": "...", "object": "...", "object_type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER"}}]}}
+{{"facts": [""" + FACT_JSON + """]}}
 
 Rules:
-- Every checkable detail of the passages, one fact each: subject -- relation -> object.
-- Do not extract facts from the CONTEXT sentences.
-- subject_type and object_type = what each entity is. An entity has type T when a T_CONFLICT would alter it:
-{types}
-  OTHER = anything else.
-- subject = the entity or event the detail is about, named fully (the full name of the event, not "the event"), in the text's language.
-- relation = how the subject relates to the object, as a short verb phrase in English (e.g. "attacked", "commanded by", "took place on", "did not capture"), whatever the language of the text. Keep its meaning exactly: a negation, a modality or a change of direction stays in the relation.
-- object = the detail itself. Copy names and numbers exactly as written (a date: in the fixed form below). Keep the text's language.
+- Every checkable detail of the TEXT of each passage, one fact each: subject -- relation -> object. CONTEXT sentences only help to understand the passage: no facts from them.
+""" + FIELD_RULES + """
 {date_rule}
 - Ignore citation markers such as [^3].
 
@@ -228,14 +261,4 @@ REVISED:
 {new}
 \"\"\"
 CONTEXT after: {after}
-"""
-
-
-# ---- --label kg: the infobox of the revision as context of the extraction ----
-# Inserted before the unit; facts are extracted from the unit only.
-INFOBOX_CONTEXT = """Context: the infobox of the article in this revision. Use it only to name the entities of the unit fully and to know what they are (person, place, unit, date...). Do not extract facts from the infobox itself.
-\"\"\"
-{context}
-\"\"\"
-
 """

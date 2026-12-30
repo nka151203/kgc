@@ -149,7 +149,7 @@ def print_report(report: dict) -> None:
 
     run = report.get("run", {})
     print("\n=== KGC (v0 vs vk: WikiSTAR section mapping -> sentence diff -> KG -> labels) ===")
-    for k in ("llm_model", "embedding_model", "config", "versions", "docs", "label", "extract", "infobox", "context",
+    for k in ("llm_model", "embedding_model", "config", "versions", "docs", "label", "extract", "context",
               "changed_sections", "match_types",
               "context_requests", "pair_requests", "verify_requests", "context_facts", "kg_requests",
               "edit_requests", "empty_extractions", "answers_at_max_tokens", "salvaged_answers",
@@ -170,11 +170,14 @@ def print_report(report: dict) -> None:
               f"{g.get('substitutions', 0)} substitutions + {g.get('pairings', 0)} pairings ({g.get('substitutions_same_value', 0)} the same; "
               f"decided by value {g.get('decided_by_value', 0)}, the rest by the SLM)")
         print(f"  yes/no questions to the SLM: {g.get('slm_node_checks', 0)} same-entity (alignment), "
-              f"{g.get('slm_verify_checks', 0)} same-entity (substitutions), "
-              f"{g.get('slm_edge_checks', 0)} same-relation, "
+              f"{g.get('slm_verify_checks', 0)} same-entity (substitutions, {g.get('slm_place_checks', 0)} of them "
+              f"same-place), {g.get('slm_edge_checks', 0)} same-relation, "
+              f"{g.get('slm_qualifier_checks', 0)} same-place (locations of a statement), "
               f"{g.get('slm_removal_checks', 0)} still-stated ({g.get('removals_still_stated', 0)} yes); "
               f"{g.get('unanswered', 0)} without a yes/no; {g.get('multi_edge_pairs', 0)} node pairs keep "
               f"several statements after edge merging")
+        print(f"  qualifiers (time / location of the same statement): {g.get('qualifier_time_conflicts', 0)} "
+              f"times differ, {g.get('qualifier_location_conflicts', 0)} places differ")
         print(f"  extraction gaps: {g.get('sections_with_unexplained_numbers', 0)} sections with a changed number "
               f"that no extracted node writes")
     print_standard_report(report)

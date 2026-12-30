@@ -3,7 +3,7 @@ Extraction of an edit: the changed sentences only, with context sentences.
 
 --edit-scope split (default): each side in its own call (build_side_prompt,
 kgc/prompts.py SIDE_EXTRACT_PROMPT). The call sees one revision only (its
-changed sentences, its own context sentences, its own infobox), so no fact of
+changed sentences and its own context sentences), so no fact of
 the other revision can leak into its graph.
 
 --edit-scope joint (ablation): one call gets both sides.
@@ -22,7 +22,7 @@ The LM still only extracts: it does not compare the texts or give labels.
                                  larger than that is cut into aligned pieces
                                  (i-th chunk of each side, MiniRAG chunking)
   build_side_prompt(...)         split: one prompt per group and side, that side's text only
-  build_prompt(...)              joint: one prompt per group, the infobox as context
+  build_prompt(...)              joint: one prompt per group
   parse_response(text)           -> (old ents, old rels, new ents, new rels, salvaged)
 """
 from __future__ import annotations
@@ -34,7 +34,7 @@ from common.diff import split_sentences, word_changes
 from common.llm_json import parse_json_object
 from .chunking import chunking_by_token_size, count_tokens
 from .facts import _fact, _salvage, facts_to_records
-from .prompts import (DATE_RULE, INFOBOX_CONTEXT, JOINT_CHANGE, JOINT_EXTRACT_PROMPT, SIDE_EXTRACT_PROMPT,
+from .prompts import (FORM_RULES, JOINT_CHANGE, JOINT_EXTRACT_PROMPT, SIDE_EXTRACT_PROMPT,
                       SIDE_PASSAGE, type_definitions)
 
 NONE = "(none)"
@@ -103,33 +103,26 @@ def group_changes(chs: list[dict], budget: int, overlap: int) -> list[list[dict]
     return groups
 
 
-def build_prompt(title: str, section: str, group: list[dict], context: str | None = None) -> str:
+def build_prompt(title: str, section: str, group: list[dict]) -> str:
     blocks = "\n".join(JOINT_CHANGE.format(k=k, before=c["before"] or NONE, old=c["old"] or NONE,
                                            new=c["new"] or NONE, after=c["after"] or NONE)
                        for k, c in enumerate(group, 1))
-    prompt = JOINT_EXTRACT_PROMPT.format(title=title, section=section, types=type_definitions(),
-                                         date_rule=DATE_RULE, changes=blocks)
-    if context:
-        prompt = prompt.replace("Change 1\n", INFOBOX_CONTEXT.format(context=context) + "Change 1\n", 1)
-    return prompt
+    return JOINT_EXTRACT_PROMPT.format(title=title, section=section, types=type_definitions(short=True),
+                                       date_rule=FORM_RULES, changes=blocks)
 
 
-def build_side_prompt(title: str, section: str, group: list[dict], side: str,
-                      context: str | None = None) -> str | None:
+def build_side_prompt(title: str, section: str, group: list[dict], side: str) -> str | None:
     """split: the passages of one side of a group (None when that side has no
     text: a pure insertion or deletion). Context sentences come from the same
-    side; ``context`` is the infobox of that side's revision."""
+    side."""
     before, after = ("before_old", "after_old") if side == "old" else ("before", "after")
     parts = [c for c in group if c[side]]
     if not parts:
         return None
     blocks = "\n".join(SIDE_PASSAGE.format(k=k, before=c[before] or NONE, text=c[side], after=c[after] or NONE)
                        for k, c in enumerate(parts, 1))
-    prompt = SIDE_EXTRACT_PROMPT.format(title=title, section=section, types=type_definitions(),
-                                        date_rule=DATE_RULE, passages=blocks)
-    if context:
-        prompt = prompt.replace("Passage 1\n", INFOBOX_CONTEXT.format(context=context) + "Passage 1\n", 1)
-    return prompt
+    return SIDE_EXTRACT_PROMPT.format(title=title, section=section, types=type_definitions(short=True),
+                                      date_rule=FORM_RULES, passages=blocks)
 
 
 def group_origin(group: list[dict], side: str | None = None) -> frozenset:
@@ -143,7 +136,7 @@ def _facts(raw) -> list[dict]:
     for f in map(_fact, raw if isinstance(raw, list) else []):
         if f is None:
             continue
-        k = (f["subject"], f["relation"], f["object"])
+        k = (f["subject"], f["relation"], f["object"], f["time"], f["location"])
         if k not in seen:
             seen.add(k)
             out.append(f)

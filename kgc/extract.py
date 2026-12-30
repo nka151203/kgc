@@ -8,7 +8,7 @@ from .prompts import DATE_RULE, EXTRACT_PROMPT, FACT_TYPES, type_definitions
 
 def build_extract_prompt(title: str, unit: dict) -> str:
     return EXTRACT_PROMPT.format(title=title, section=unit["section"], kind=unit["kind"], text=unit["text"],
-                                 types=type_definitions(), date_rule=DATE_RULE)
+                                 types=type_definitions(short=True), date_rule=DATE_RULE)
 
 
 def parse_facts(response: str, unit: dict) -> list[dict] | None:

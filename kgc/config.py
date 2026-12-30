@@ -19,11 +19,10 @@ WORKERS = 4                  # parallel LLM requests
 # ---- extraction ----
 EXTRACT = "facts"            # "facts" (old KGC fact JSON) or "records" (MiniRAG records, ablation)
 EDIT_SCOPE = "split"         # "split": one call per side of an edit, its changed sentences with its own context
-                             # sentences and infobox (no leak between the two revisions);
+                             # sentences (no leak between the two revisions);
                              # "joint": one call sees both sides; "section": two calls, whole old / new section;
                              # "hunks": two calls, changed sentences without context (ablations)
 CONTEXT_SENTENCES = 1        # split / joint: unchanged sentences shown around each change, as context (no facts)
-NO_INFOBOX = False           # True: no infobox as context in the extraction prompt (ablation)
 CHUNK_TOKENS = 1200          # MiniRAG chunk size (tiktoken gpt-4o tokens); split / joint: old + new text of
                              # one group of changes
 CHUNK_OVERLAP = 100          # MiniRAG chunk overlap (tokens)

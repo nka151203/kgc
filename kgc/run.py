@@ -15,9 +15,11 @@ every label comes from the diff of two small graphs.
                 are grouped (at most --chunk-tokens 1200 tokens of old + new
                 text per group) and each side of a group gets its own call: its
                 changed sentences, --context-sentences 1 unchanged sentence of
-                its own side around each change (no facts from it) and its own
-                revision's infobox. A call never sees the other revision, so
-                nothing leaks between them -> G_old, G_new.
+                its own side around each change (no facts from it). A call
+                never sees the other revision, so nothing leaks between them
+                -> G_old, G_new. No infobox in the prompt (it cost ~37% of the
+                input tokens, and a small LM may copy a name or a number from
+                it over the changed sentence).
                 --edit-scope joint (ablation): one call sees both sides and
                 names things identically on both (risk: the other side leaks
                 into the facts). Other ablations, two calls per edit: --edit-scope section
@@ -25,9 +27,7 @@ every label comes from the diff of two small graphs.
                 sentences only), MiniRAG token chunking (kgc/chunking.py:
                 --chunk-tokens 1200, --chunk-overlap 100), --extract facts
                 (kgc/facts.py: the old KGC fact JSON) or records (MiniRAG).
-                The infobox is put in the prompt as context (full names, what
-                the entities are), no fact is extracted from it (--no-infobox
-                to ablate). No graph of the whole article. Entity nodes linked
+                No graph of the whole article. Entity nodes linked
                 to section nodes, merged by identical normalized name only.
                 --max-tokens caps each answer.
   4. graph diff (kgc/graphdiff.py): a node is its normalized name (only
@@ -57,7 +57,6 @@ Usage
   python CDC/kgc/run.py --limit-docs 2      # quick check
   python CDC/kgc/run.py                     # all 65 articles, v1 v2 v3 (one label per section)
   python CDC/kgc/run.py --multi-label       # every label (WikiSTAR's original setting), in <run>_multi/
-  python CDC/kgc/run.py --no-infobox        # ablation: edit graphs without the infobox
   python CDC/kgc/run.py --edit-scope section  # ablation: two calls per edit, whole sections (earlier design)
   python CDC/kgc/run.py --edit-scope hunks    # ablation: two calls per edit, changed sentences only
   python CDC/kgc/run.py --edit-scope section --extract records   # ablation: MiniRAG records
@@ -66,7 +65,7 @@ Usage
   python CDC/kgc/run.py --eval-only CDC/result/kgc/<model>/kg_split/metrics.json
 
 The LLM cache is CDC/result/kgc/<model>/llm_cache.jsonl (shared by every
-configuration); outputs go to CDC/result/kgc/<model>/kg[_noinfobox][_split|_joint|_hunks][_records]/
+configuration); outputs go to CDC/result/kgc/<model>/kg[_split|_joint|_hunks][_records]/
 (--label kg) or <model>/llm_<context>/ (--label llm).
 """
 from __future__ import annotations
@@ -339,11 +338,6 @@ def run_llm(args, annotations, doc_keys, titles, out_dir):
     print(f"\nresults: {run_dir}")
 
 
-def infobox_title(secs: dict) -> str | None:
-    """The WikiSTAR section of the infobox ("Infobox: ..."), if the revision has one."""
-    return next((t for t in secs if t.lower().startswith("infobox")), None)
-
-
 def run_graph(args, annotations, doc_keys, titles, out_dir):
     """--label kg (default): the (small) LM extracts two small graphs per changed
     section and answers yes/no questions; labels come from the graph diff."""
@@ -374,27 +368,19 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     with_hunks = [u for u in units if u["hunks"]]
     match_types = dict(Counter(u["match_type"] for u in units))
 
-    # ---- 2. extraction requests: (infobox + section) on each side of each edit, MiniRAG chunking ----
-    def chunk_prompts(d, section, text, context=None):
-        return [build_prompt(titles[d], section, c["content"], context)
+    # ---- 2. extraction requests: the changed text on each side of each edit, MiniRAG chunking ----
+    def chunk_prompts(d, section, text):
+        return [build_prompt(titles[d], section, c["content"])
                 for c in chunking_by_token_size(text, args.chunk_overlap, args.chunk_tokens)]
 
     prompts: dict[str, object] = {}
-    n_with_infobox = 0
-
-    def infobox_context(d, rev, sec):
-        """The infobox of the revision, as context inside the prompt (none when it is the edited section)."""
-        ib = None if args.no_infobox else infobox_title(sections[(d, rev)])
-        return sections[(d, rev)][ib]["content"].strip() if ib and ib != sec else ""
 
     for u in with_hunks if joint else []:
         # one call per group of changes: ORIGINAL and REVISED changed sentences together
         d, v, _ = u["key"]
         groups = J.group_changes(J.changes(u["old"], u["new"], args.context_sentences), args.chunk_tokens,
                                  args.chunk_overlap)
-        context = infobox_context(d, "v0", u["old_section"])   # same in v0 and vk unless the infobox is edited
-        n_with_infobox += bool(context)
-        u["joint_prompts"] = [J.build_prompt(titles[d], u["section"], g, context or None) for g in groups]
+        u["joint_prompts"] = [J.build_prompt(titles[d], u["section"], g) for g in groups]
         u["joint_origins"] = [J.group_origin(g) for g in groups]
         for p in u["joint_prompts"]:
             prompts.setdefault(p, None)
@@ -407,11 +393,8 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         for side, rev in (("old", "v0"), ("new", v)):
             sec = u["old_section"] if side == "old" else u["section"]
             if args.edit_scope == "split":
-                context = infobox_context(d, rev, sec)
-                built = [(J.build_side_prompt(titles[d], sec, g, side, context or None), J.group_origin(g, side))
-                         for g in groups]
+                built = [(J.build_side_prompt(titles[d], sec, g, side), J.group_origin(g, side)) for g in groups]
                 ps = [p for p, _ in built if p]
-                n_with_infobox += bool(context and ps)
                 u[f"{side}_parts"] = [(sec, ps)] if ps else []
                 u[f"{side}_origins"] = [o for p, o in built if p]
                 for p in ps:
@@ -421,24 +404,19 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
                 text = u[side] or ""
             else:                                # ablation: only the changed sentences
                 text = "\n".join(h[side] for h in u["hunks"] if h[side])
-            # the infobox of the revision is context *inside* the prompt: facts come from the section only
-            context = infobox_context(d, rev, sec)
-            n_with_infobox += bool(context and text.strip())
-            u[f"{side}_parts"] = [(sec, chunk_prompts(d, sec, text, context or None))] if text.strip() else []
+            u[f"{side}_parts"] = [(sec, chunk_prompts(d, sec, text))] if text.strip() else []
             for _, ps in u[f"{side}_parts"]:
                 for p in ps:
                     prompts.setdefault(p, None)
     if joint:
         n_rows = sum(len(u["joint_prompts"]) for u in with_hunks)
         scope = (f"joint extraction of the changed sentences of both sides, {args.context_sentences} context "
-                 f"sentence(s) around each change, at most {args.chunk_tokens} tokens of text per call "
-                 f"({n_with_infobox} edits with the infobox as context)")
+                 f"sentence(s) around each change, at most {args.chunk_tokens} tokens of text per call")
     else:
         n_rows = sum(len(ps) for u in with_hunks for side in ("old", "new") for _, ps in u[f"{side}_parts"])
         scope = (f"edit graphs from the {'section' if args.edit_scope == 'section' else 'changed sentences'}"
                  f"{f', one call per side, {args.context_sentences} context sentence(s) of its own side' if args.edit_scope == 'split' else ''}"
-                 f"{' with the infobox as context' if not args.no_infobox else ''} ({n_with_infobox} section sides "
-                 f"with an infobox), {args.chunk_tokens}-token chunks (overlap {args.chunk_overlap})")
+                 f", {args.chunk_tokens}-token chunks (overlap {args.chunk_overlap})")
     print(f"[prep] {len(units)} changed sections (match types {match_types}), {len(with_hunks)} with hunks; "
           f"--edit-scope {args.edit_scope}: {scope}; {n_rows} extraction calls from scratch, {len(prompts)} after "
           f"dedupe; yes/no checks are known only after extraction")
@@ -459,7 +437,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         return
 
     llm = ChatLLM(out_dir / "llm_cache.jsonl")       # one cache per model, shared by every configuration
-    run_dir = out_dir / ("kg" + ("" if not args.no_infobox else "_noinfobox")
+    run_dir = out_dir / ("kg"
                          + {"section": "", "hunks": "_hunks", "joint": "_joint", "split": "_split"}[args.edit_scope]
                          + ("" if args.extract == "facts" else "_records")
                          + ("" if args.single_label else "_multi"))
@@ -531,20 +509,25 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     node_answers = ask({k: sd.node_prompts(titles_of[k]) for k, sd in diffs.items()}, "same-entity")
     for k, sd in diffs.items():
         sd.set_node_answers(node_answers[k])
-    # then, in one round: substitutions code could not decide ("same entity?"),
-    # statements left apart between two kept nodes ("can both be true?") and
-    # original nodes the revision may no longer state ("still stated?")
+    # then, in one round: substitutions code could not decide ("same entity?" /
+    # "same place?"), statements left apart between two kept nodes ("can both be
+    # true?"), the locations of the same statement ("same place?") and original
+    # nodes the revision may no longer state ("still stated?"). Order matters:
+    # qualifiers need the statement groups of edge_prompts, removal skips the
+    # qualifiers already compared.
     jobs, cuts = {}, {}
     for k, sd in diffs.items():
-        v, e, r = sd.verify_prompts(titles_of[k]), sd.edge_prompts(titles_of[k]), sd.removal_prompts(titles_of[k])
-        cuts[k] = (len(v), len(v) + len(e))
-        jobs[k] = v + e + r
-    answers = ask(jobs, "same-entity / same-relation / still-stated")
+        v, e = sd.verify_prompts(titles_of[k]), sd.edge_prompts(titles_of[k])
+        q, r = sd.qualifier_prompts(titles_of[k]), sd.removal_prompts(titles_of[k])
+        cuts[k] = (len(v), len(v) + len(e), len(v) + len(e) + len(q))
+        jobs[k] = v + e + q + r
+    answers = ask(jobs, "same-entity / same-relation / same-place / still-stated")
     for k, sd in diffs.items():
-        a, b = cuts[k]
+        a, b, c = cuts[k]
         sd.set_verify_answers(answers[k][:a])
         sd.set_edge_answers(answers[k][a:b])
-        sd.set_removal_answers(answers[k][b:])
+        sd.set_qualifier_answers(answers[k][b:c])
+        sd.set_removal_answers(answers[k][c:])
 
     # ---- 5. labels ----
     pred_by_section, records = {}, []
@@ -580,12 +563,12 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME") if embedder else None,
         "versions": args.versions, "docs": len(doc_keys), "label": "kg", "extract": args.extract,
         "single_label": args.single_label,
-        "infobox": not args.no_infobox, "changed_sections": len(units), "match_types": match_types,
+        "changed_sections": len(units), "match_types": match_types,
         "edit_requests": len(prompts), "empty_extractions": n_empty, "request_failures": n_request_fail,
         "answers_at_max_tokens": n_capped, "salvaged_answers": n_salvaged, "check_failures": n_check_fail,
         "graph": dict(graph_totals),
         "config": args.config_file,
-        "params": {k: getattr(args, k) for k in ("extract", "max_tokens", "no_infobox", "edit_scope",
+        "params": {k: getattr(args, k) for k in ("extract", "max_tokens", "edit_scope",
                                                  "context_sentences", "chunk_tokens",
                                                  "chunk_overlap", "node_ask_threshold",
                                                  "node_ask_top_k", "edge_merge_threshold",
@@ -641,7 +624,7 @@ def main():
                          "llm: fact pairs + LLM verification of every candidate (ablation)")
     ap.add_argument("--edit-scope", choices=["split", "joint", "section", "hunks"], default=cfg["EDIT_SCOPE"],
                     help="--label kg: split = one call per side, its changed sentences with its own context "
-                         "sentences and infobox (default, no leak between revisions); joint = one call sees both "
+                         "sentences (default, no leak between revisions); joint = one call sees both "
                          "sides; section = two calls, whole old / new section; hunks = two calls, changed "
                          "sentences without context (ablations)")
     ap.add_argument("--context-sentences", type=int, default=cfg["CONTEXT_SENTENCES"],
@@ -653,8 +636,6 @@ def main():
                     help="--label kg: cap on each extraction answer (0 = server default)")
     ap.add_argument("--chunk-tokens", type=int, default=cfg["CHUNK_TOKENS"], help="MiniRAG chunk size (tiktoken gpt-4o tokens)")
     ap.add_argument("--chunk-overlap", type=int, default=cfg["CHUNK_OVERLAP"], help="MiniRAG chunk overlap (tokens)")
-    ap.add_argument("--no-infobox", action="store_true", default=cfg["NO_INFOBOX"],
-                    help="--label kg: edit graphs from the section only, without the infobox as context (ablation)")
     ap.add_argument("--node-ask-threshold", type=float, default=cfg["NODE_ASK_THRESHOLD"],
                     help="--label kg: an original-only and a revised-only node with a name cosine above this -> "
                          "one yes/no SLM question (same entity?)")

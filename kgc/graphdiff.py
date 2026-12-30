@@ -3,8 +3,8 @@ Labels from the diff of two small graphs (--label kg).
 
 For one changed section, the small LM has extracted (kgc/facts.py, or MiniRAG
 records with --extract records) a graph of the original side G_old (the old
-section) and one of the revised side G_new (the new section). The infobox of
-each revision is only context in the extraction prompt; no fact comes from it.
+section) and one of the revised side G_new (the new section), from the changed
+sentences only (no infobox in the prompt).
 
   Every fact keeps the hunks (sentence diff blocks) it was extracted from, so
   "is it in a changed sentence?" is read from where it comes from, not from
@@ -31,10 +31,26 @@ each revision is only context in the extraction prompt; no fact comes from it.
      substitution  an old-only node T and a new-only node U hang on the same
                    kept node by the same relation (cosine > 0.95): U took T's
                    place. pairing: the same in one hunk without a kept node.
+                   A TIME or QUANTITY node is not such an anchor (a value, not
+                   an entity: two places attacked in the same month are not one
+                   place). LOCATION pairs are asked "same place?" (one place
+                   inside the other counts as the same).
                    Decided by code only from typed values (different /
                    compatible dates, numbers with the same unit), else by the
                    SLM ("same entity?", from alignment or asked now):
-                   different -> {TYPE}_CONFLICT
+                   different -> {TYPE}_CONFLICT. Dates (object or time): a
+                   month replaced by a season that holds it is the same, one
+                   outside it differs (DRY 11-4, RAINY 5-10, SPRING 1-3, SUMMER
+                   4-7, AUTUMN 8-10, WINTER 11-12), the year must match; a season
+                   replaced by a month -> INFO_LOSS (rule-based, no SLM).
+     qualifiers    the same statement (between two kept nodes, merged by code)
+                   stated with a time / location on both sides: qualifiers that
+                   agree are matched first, the rest paired (one left on each
+                   side, or the same time / the same place). Times are compared
+                   by value (kgc/values.py, the same comparison as a date
+                   object): they differ -> TIME_CONFLICT. Two places: "same
+                   place?" -> "no" -> LOCATION_CONFLICT. A qualifier on one side
+                   only gives no conflict (the removal rule may ask about it).
      statements    an original statement between two kept nodes left apart,
                    extracted from a changed sentence, and its closest revised
                    statement (either direction, cosine > --edge-ask-threshold
@@ -60,17 +76,25 @@ from . import config as C
 from .graph import _dot, _unit
 from .minirag import TYPE_TO_LABEL, EntityGraph, canon_name
 from common.diff import split_sentences
-from .prompts import DELETED_TEXT, NONE_TEXT, SAME_ENTITY_PROMPT, SAME_RELATION_PROMPT, STILL_STATED_PROMPT
-from .values import compatible, decide, parse_value
+from .prompts import (DELETED_TEXT, NONE_TEXT, SAME_ENTITY_PROMPT, SAME_PLACE_PROMPT, SAME_RELATION_PROMPT,
+                      STILL_STATED_PROMPT)
+from .values import compatible, date_numbers, date_tagged, decide, parse_value, time_shift
 
 _WORD = re.compile(r"\[\^\d+\]|\w+", flags=re.UNICODE)
 _MARKER = re.compile(r"\[\^\d+\]")
 _UNTYPED = (None, "other")
+_VALUE_TYPES = ("time", "quantity")         # values, not entities: never the anchor of a substitution
 _YESNO = re.compile(r"\b(yes|no|có|không)\b", flags=re.IGNORECASE)
 
 
+_THOUSANDS = re.compile(r"(?<=\d)[.,](?=\d{3}(?!\d))")
+
+
 def words(text: str) -> list[str]:
-    return [w.casefold() for w in _WORD.findall(text or "")]
+    """Lower-case words; a thousands separator does not split a number ("1.200",
+    "1,200" -> "1200"), so a quantity in the fixed form NUMBER|UNIT is found in the
+    text as written. "2,5" (a decimal) stays two words, as in "2.5"."""
+    return [w.casefold() for w in _WORD.findall(_THOUSANDS.sub("", text or ""))]
 
 
 def _contains(seq: list[str], sub: list[str]) -> bool:
@@ -98,16 +122,28 @@ def _changed_words(hunks: list[dict]) -> list[tuple[set, set]]:
     return out
 
 
-def _date_parts(value) -> list[int] | None:
-    """The known numbers of a date value (year, month, day, hour, minute); [] for a
-    date with only a season or a part of the day."""
-    return [p for p in value[1][:5] if p is not None] if value and value[0] == "date" else None
+_date_parts = date_numbers          # known numbers of a date (both ends of an interval)
+_date_tagged = date_tagged          # a season, a part of the day or a MOD: English words of the form
 
 
-def _date_tagged(value) -> bool:
-    """A date with a season or a part of the day: written in English in the fixed
-    form, so its words cannot be found in the text."""
-    return bool(value and value[0] == "date" and (value[1][5] or value[1][6]))
+def _verdict(old, new):
+    """Code's decision on an original and a revised value: True (the same),
+    False (they differ), "info_loss" (a season replaced by a month: the month has
+    no ground in the original), None (code cannot tell). A month replaced by a
+    season that holds it is the same ("tháng 12/1974" -> "mùa khô 1974"), one
+    outside it differs; the year must match (kgc/values.py time_shift)."""
+    shift = time_shift(old, new)
+    if shift is not None:
+        return {"paraphrase": True, "conflict": False, "info_loss": "info_loss"}[shift]
+    return decide(old, new)
+
+
+def _spellings(p: int) -> set:
+    """How a number of a date may be written: "5", "05"; a year also short ("1947" in "1946–47")."""
+    out = {str(p), f"{p:02d}"}
+    if p >= 1000:
+        out.add(str(p)[-2:])
+    return out
 
 
 def _mentioned(seq: list[str], ws: list[str], date: list[int] | None) -> bool:
@@ -116,13 +152,13 @@ def _mentioned(seq: list[str], ws: list[str], date: list[int] | None) -> bool:
     of "1972-05-03-X:X" in "ngày 3/5/1972" or "3 tháng 5 năm 1972")."""
     if date is not None:
         have = set(seq)
-        return all(str(p) in have or f"{p:02d}" in have for p in date)
+        return all(_spellings(p) & have for p in date)
     return _contains(seq, ws)
 
 
 def _hit_words(ws: list[str], date: list[int] | None) -> set:
     """The words of a name that a changed-word set can hit."""
-    return {v for p in date for v in (str(p), f"{p:02d}")} if date is not None else set(ws)
+    return {v for p in date for v in _spellings(p)} if date is not None else set(ws)
 
 
 def _node(g: EntityGraph, k: str) -> dict:
@@ -162,6 +198,7 @@ class SectionDiff:
         self._mapping = {}
         self.node_jobs, self.n_slm_node_merges, self._node_answer = [], 0, {}
         self.verify_jobs, self.removal_jobs = [], []
+        self.qual_jobs, self.qual_time, self.qual_loss, self._qual_nodes = [], [], [], set()
         self._build()
 
     # ---- graph alignment: original-only / revised-only nodes the SLM says are the same ----
@@ -191,9 +228,10 @@ class SectionDiff:
                 self.node_jobs.append({"old": a, "new": b, "similarity": round(s, 3), "same": None})
         return [self._entity_prompt(title, j["old"], j["new"]) for j in self.node_jobs]
 
-    def _entity_prompt(self, title: str, t: str, u: str) -> str:
-        """"Same entity?" with the original sentence of t and the revised sentence of u."""
-        return SAME_ENTITY_PROMPT.format(section=self.new_section, title=title,
+    def _entity_prompt(self, title: str, t: str, u: str, place: bool = False) -> str:
+        """"Same entity?" (``place``: "same place?") with the original sentence of t and
+        the revised sentence of u."""
+        return (SAME_PLACE_PROMPT if place else SAME_ENTITY_PROMPT).format(section=self.new_section, title=title,
                                          old=self.eo[t]["name"], new=self.en[u]["name"],
                                          old_text=self._node_sentence(self.eo[t], "old") or NONE_TEXT,
                                          new_text=self._node_sentence(self.en[u], "new") or NONE_TEXT)
@@ -276,12 +314,12 @@ class SectionDiff:
         by_kept_new: dict[str, list] = {}
         for x, y, src, rel in self._statements(self.gn, "new"):
             for u, kpt in ((x, y), (y, x)):
-                if u in new_only and kpt in self.kept:
+                if u in new_only and kpt in self.kept and self.en[kpt]["type"] not in _VALUE_TYPES:
                     by_kept_new.setdefault(kpt, []).append((u, rel, src == u))
         cands = []
         for x, y, src, rel in self._statements(self.go, "old"):
             for t, kpt in ((x, y), (y, x)):
-                if t not in old_only or kpt not in self.kept:
+                if t not in old_only or kpt not in self.kept or self.eo[kpt]["type"] in _VALUE_TYPES:
                     continue
                 for u, rel2, u_is_src in by_kept_new.get(kpt, []):
                     if (src == t) != u_is_src:
@@ -311,12 +349,16 @@ class SectionDiff:
         numbers with the same unit). Else the SLM's "same entity?" answer: from graph alignment if it was asked there
         ("slm_align"), otherwise asked by verify_prompts ("slm", None until then).
         An untyped pair gives no label and is not asked."""
-        v = decide(self.eo[t]["value"], self.en[u]["value"])
+        v = _verdict(self.eo[t]["value"], self.en[u]["value"])
+        if v == "info_loss":
+            return False, "season_to_month"
         if v is not None:
             return v, "value"
         if typ not in TYPE_TO_LABEL:
             return None, "untyped"
         if (t, u) in self._node_answer:
+            if typ == "location" and self._node_answer[(t, u)] is False:
+                return None, "slm"           # not the same entity, maybe the same place (one inside the other)
             return self._node_answer[(t, u)], "slm_align"
         return None, "slm"
 
@@ -325,7 +367,8 @@ class SectionDiff:
         """One "same entity?" question per substitution / pairing that code could not
         decide; no answer, no label."""
         self.verify_jobs = [s for s in self.substitutions if s["same"] is None and s["by"] == "slm"]
-        return [self._entity_prompt(title, s["old"], s["new"]) for s in self.verify_jobs]
+        return [self._entity_prompt(title, s["old"], s["new"], place=s["type"] == "location")
+                for s in self.verify_jobs]
 
     def set_verify_answers(self, answers: list) -> None:
         for s, a in zip(self.verify_jobs, answers):
@@ -397,9 +440,11 @@ class SectionDiff:
                     continue
                 for src, rel in e["items"]:
                     other = y if src == x else x
+                    qs = sorted(e.get("quals", {}).get((src, rel), set()), key=str)
                     groups.setdefault((x, y), []).append(
                         {"side": side, "src": src, "rel": rel, "names": (g.names[src], g.names[other]),
-                         "origins": e.get("origins", {}).get((src, rel))})
+                         "origins": e.get("origins", {}).get((src, rel)), "quals": qs,
+                         "qual": self._qual_text(g, qs)})
         self._edge_groups, jobs = [], []
         for items in groups.values():
             if not {i["side"] for i in items} >= {"old", "new"}:
@@ -486,7 +531,17 @@ class SectionDiff:
 
     @staticmethod
     def _statement(it: dict) -> str:
-        return f"{it['names'][0]} — {it['rel']} — {it['names'][1]}"
+        return f"{it['names'][0]} — {it['rel']} — {it['names'][1]}{it.get('qual', '')}"
+
+    @staticmethod
+    def _qual_text(g: EntityGraph, qs) -> str:
+        """" (time: …, location: …)" of a statement, one group per time it is stated."""
+        parts = []
+        for t, loc in qs:
+            bits = ([f"time: {g.names[t]}"] if t else []) + ([f"location: {g.names[loc]}"] if loc else [])
+            if bits:
+                parts.append(", ".join(bits))
+        return f" ({' | '.join(parts)})" if parts else ""
 
     def _edge_touched(self, it: dict, side: str) -> bool:
         """The statement was extracted from a hunk with changed words on its side
@@ -519,13 +574,104 @@ class SectionDiff:
         self.n_multi_edges = sum(1 for grp in getattr(self, "_edge_groups", []) if len(self._members(grp)) > 1)
         return [j for j in self.edge_jobs if j["same"] is False]
 
+    # ---- qualifiers: the time and the location of the same statement ----
+    # Statements merged by code (between two kept nodes, same direction, relation
+    # equal or cosine > edge_merge_threshold) and stated with qualifiers on both
+    # sides. Called after edge_prompts (its groups), before removal_prompts.
+    def qualifier_prompts(self, title: str) -> list[str]:
+        self.qual_jobs, self.qual_time, self.qual_loss, self._qual_nodes = [], [], [], set()
+        done = {(s["old"], s["new"]) for s in self.substitutions}   # already compared as a substitution
+        asked = set()
+        for grp in self._edge_groups:
+            items = grp["items"]
+            for root, ms in self._members(grp).items():
+                olds = [i for i in ms if items[i]["side"] == "old"]
+                news = [i for i in ms if items[i]["side"] == "new"]
+                if not olds or not news:
+                    continue
+                if not (any(self._edge_touched(items[i], "old") for i in olds)
+                        or any(self._edge_touched(items[i], "new") for i in news)):
+                    continue                                   # not an edit
+                hunk = _first(self._group_hunks(grp, root, "old") | self._group_hunks(grp, root, "new"))
+                for (o, io), (n, jn) in self._match_quals(self._quals(items, olds), self._quals(items, news)):
+                    (to, lo), (tn, ln) = o, n
+                    if to and tn and to != tn and (to, tn) not in done:
+                        self._qual_nodes.add(to)
+                        v = _verdict(self.eo[to]["value"], self.en[tn]["value"])
+                        if v is False or v == "info_loss":
+                            (self.qual_time if v is False else self.qual_loss).append(
+                                {"old": to, "new": tn, "items": (items[io], items[jn]), "hunk": hunk})
+                    if lo and ln and lo != ln and (lo, ln) not in done:
+                        self._qual_nodes.add(lo)
+                        if (lo, ln) not in asked:
+                            asked.add((lo, ln))
+                            self.qual_jobs.append({"old": lo, "new": ln, "items": (items[io], items[jn]),
+                                                   "hunk": hunk, "same": None})
+        out = []
+        for j in self.qual_jobs:
+            io, jn = j["items"]
+            po, pn = self.eo[j["old"]]["name"], self.en[j["new"]]["name"]
+            out.append(SAME_PLACE_PROMPT.format(
+                section=self.new_section, title=title, old=po, new=pn,
+                old_text=self._best_sentence(self._ends(io) | set(words(po)), "old", io.get("origins")) or NONE_TEXT,
+                new_text=self._best_sentence(self._ends(jn) | set(words(pn)), "new", jn.get("origins")) or NONE_TEXT))
+        return out
+
+    def set_qualifier_answers(self, answers: list) -> None:
+        for j, a in zip(self.qual_jobs, answers):
+            j["same"] = a                                     # only False (the SLM's "no") -> LOCATION_CONFLICT
+
+    @staticmethod
+    def _quals(items: list, idx: list) -> list:
+        """(qualifier, item index) of the statements ``idx``: each (time node,
+        location node) once, the first statement stating it."""
+        out = {}
+        for i in idx:
+            for q in items[i]["quals"]:
+                if any(q):
+                    out.setdefault(q, i)
+        return sorted(out.items(), key=lambda x: str(x[0]))
+
+    def _match_quals(self, qo: list, qn: list) -> list:
+        """Pairs of original / revised qualifiers of one statement to compare.
+        Qualifiers that agree (times compatible or one missing, the same place or
+        one missing) are matched and dropped; of the rest, one left on each side is
+        a pair, else pairs share the time (compare places) or the place (compare
+        times). Unpaired: no conflict."""
+        def time_ok(a, b):
+            return a is None or b is None or a == b or _verdict(self.eo[a]["value"], self.en[b]["value"]) in (True, None)
+
+        def place_ok(a, b):
+            return a is None or b is None or a == b
+        ro, rn = list(qo), list(qn)
+        for o in list(ro):
+            for n in rn:
+                if time_ok(o[0][0], n[0][0]) and place_ok(o[0][1], n[0][1]):
+                    ro.remove(o)
+                    rn.remove(n)
+                    break
+        if len(ro) == 1 and len(rn) == 1:
+            return [(ro[0], rn[0])]
+        pairs = []
+        for o in ro:
+            for n in rn:
+                (to, lo), (tn, ln) = o[0], n[0]
+                if (to and tn and time_ok(to, tn)) or (lo and lo == ln):
+                    pairs.append((o, n))
+                    rn.remove(n)
+                    break
+        return pairs
+
+    def _ends(self, it: dict) -> set:
+        return set().union(*(_hit_words(words(n), _date_parts(parse_value(n))) for n in it["names"]))
+
     # ---- removal: an original node gone from the revision -> "still stated?" ----
     def _removal_candidates(self) -> list[str]:
         """Old-only nodes, not replaced, from a changed original sentence, whose
         value and name the new section does not hold any more. The shortcut (value
         or name still there -> not asked) only spares a question: a label always
         needs the SLM's "no"."""
-        replaced = {s["old"] for s in self.substitutions}
+        replaced = {s["old"] for s in self.substitutions} | self._qual_nodes
         new_words = words(self.new_text)
         new_values = [e["value"] for e in self.en.values() if e["value"]]
         out = []
@@ -542,10 +688,12 @@ class SectionDiff:
         """The original facts of node k, one per line (the node alone if it has none)."""
         lines = []
         for (x, y), e in sorted(self.go.edges.items()):
-            if k in (x, y):
-                for src, rel in sorted(e["items"]):
+            for src, rel in sorted(e["items"]):
+                qs = sorted(e.get("quals", {}).get((src, rel), set()), key=str)
+                if k in (x, y) or any(k in q for q in qs):
                     other = y if src == x else x
-                    lines.append(f"- {self.go.names[src]} — {rel} — {self.go.names[other]}")
+                    lines.append(f"- {self.go.names[src]} — {rel} — {self.go.names[other]}"
+                                 f"{self._qual_text(self.go, qs)}")
         return "\n".join(lines) or f"- {self.eo[k]['name']}"
 
     def removal_prompts(self, title: str) -> list[str]:
@@ -574,6 +722,8 @@ class SectionDiff:
                 continue                                      # not decided (no SLM answer): no label
             label = f"{TYPE_TO_LABEL[s['type']]}_CONFLICT" if s["type"] in TYPE_TO_LABEL else None
             rule = s.get("rule", "substitution") if label else "substitution_untyped"
+            if s["by"] == "season_to_month":
+                label, rule = "INFO_LOSS", "time_season_to_month"
             out.append({"rule": rule, "label": label, "decided_by": s["by"],
                         "old": self.eo[s["old"]]["name"], "new": self.en[s["new"]]["name"], "type": s["type"],
                         "via": self.eo[s["via"]]["name"] if s["via"] else None, "relation": s["relation"],
@@ -589,6 +739,22 @@ class SectionDiff:
                 if m not in self.new_text:
                     out.append({"rule": "citation", "label": "INFO_LOSS", "old": m, "new": None, "type": None,
                                 "hunk": i})
+        for j in self.qual_time:
+            io, jn = j["items"]
+            out.append({"rule": "qualifier_time", "label": "TIME_CONFLICT", "decided_by": "value",
+                        "old": self.eo[j["old"]]["name"], "new": self.en[j["new"]]["name"], "type": "time",
+                        "statement": [self._statement(io), self._statement(jn)], "hunk": j["hunk"]})
+        for j in self.qual_loss:
+            io, jn = j["items"]
+            out.append({"rule": "qualifier_season_to_month", "label": "INFO_LOSS", "decided_by": "value",
+                        "old": self.eo[j["old"]]["name"], "new": self.en[j["new"]]["name"], "type": "time",
+                        "statement": [self._statement(io), self._statement(jn)], "hunk": j["hunk"]})
+        for j in self.qual_jobs:
+            if j["same"] is False:
+                io, jn = j["items"]
+                out.append({"rule": "qualifier_location", "label": "LOCATION_CONFLICT", "decided_by": "slm",
+                            "old": self.eo[j["old"]]["name"], "new": self.en[j["new"]]["name"], "type": "location",
+                            "statement": [self._statement(io), self._statement(jn)], "hunk": j["hunk"]})
         for j in self._relation_conflicts():
             grp, o, n = j["group"], j["old"], j["new"]
             out.append({"rule": "relation_slm", "label": "EVENT_CONFLICT", "decided_by": "slm",
@@ -624,11 +790,17 @@ class SectionDiff:
                 "slm_verify_checks": len(self.verify_jobs),
                 "slm_removal_checks": len(self.removal_jobs),
                 "removals_still_stated": sum(j["still"] is True for j in self.removal_jobs),
+                "slm_place_checks": sum(s["type"] == "location" for s in self.verify_jobs),
+                "slm_qualifier_checks": len(self.qual_jobs),
+                "qualifier_time_conflicts": len(self.qual_time),
+                "season_to_month": len(self.qual_loss) + sum(s["by"] == "season_to_month" for s in self.substitutions),
+                "qualifier_location_conflicts": sum(j["same"] is False for j in self.qual_jobs),
                 "multi_edge_pairs": self.n_multi_edges, "slm_edge_checks": len(self.edge_jobs),
                 "unanswered": sum(bool(j.get("unanswered")) for j in self.edge_jobs)
                 + sum(1 for j in self.node_jobs if j.get("unanswered"))
                 + sum(1 for s in self.verify_jobs if s["same"] is None)
-                + sum(1 for j in self.removal_jobs if j["still"] is None),
+                + sum(1 for j in self.removal_jobs if j["still"] is None)
+                + sum(1 for j in self.qual_jobs if j["same"] is None),
                 "sections_with_unexplained_numbers": int(any(self.unexplained_numbers().values()))}
 
 
