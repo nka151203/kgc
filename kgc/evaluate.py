@@ -173,7 +173,8 @@ def print_report(report: dict) -> None:
               f"facts; {g.get('fact_identical', 0)} identical, {g.get('fact_no_match', 0)} without a revised fact "
               f"near it, {g.get('fact_no_slot', 0)} with no different slot; {g.get('fact_pairs', 0)} pairs")
         print(f"  filter (batched): A={g.get('fact_filter_A', 0)} B={g.get('fact_filter_B', 0)} "
-              f"C={g.get('fact_filter_C', 0)} unreadable={g.get('fact_filter_unanswered', 0)}; confirmation: "
+              f"C={g.get('fact_filter_C', 0)} unreadable={g.get('fact_filter_unanswered', 0)}; "
+              f"{g.get('fact_already_in_old', 0)} not confirmed (closest revised fact already in the original); confirmation: "
               f"{g.get('fact_confirm_asked', 0)} asked ({g.get('fact_direct', 0)} without a B, one contradicting "
               f"value), A={g.get('fact_confirm_A', 0)} B={g.get('fact_confirm_B', 0)} C={g.get('fact_confirm_C', 0)} "
               f"unreadable={g.get('fact_confirm_unanswered', 0)}")

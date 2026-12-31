@@ -26,6 +26,13 @@ several slots, or slots that differ but mean the same.
                 its names have cosine < FACT_REPLACED_COS (0.8)
   4. filter     the SLM, FACT_BATCH (8) pairs of one section per question:
                 A same / B contradiction / C about something else
+  4b. in old    a pair whose closest revised fact links two other entities that
+                the original graph already links (any relation) is not
+                confirmed: that revised fact is in both revisions, it cannot
+                stand in another fact's place. Not when both facts link the
+                same two entities (only the relation / time / location differ:
+                a real change of a date stays). The fact stays a candidate shown
+                to the SLM; no request is added.
   5. confirm    each pair answered B, plus each pair with cosine >
                 FACT_DIRECT_COS (0.85) and exactly one replaced slot whose values
                 contradict, is asked alone with FACT_CONTEXT (6) other nearby
@@ -127,6 +134,7 @@ class FactDiff:
         self.node_jobs = []                                  # (the viewer reads it, as for SectionDiff)
         self.embed_fn, self.batch, self.direct_cos = embed_fn, batch, direct_cos
         self.old, self.new = facts_of(g_old), facts_of(g_new)
+        self._old_ends = {(f["subject"], f["object"]) for f in self.old}   # entity pairs the original links
         new_keys = {f["key"] for f in self.new}
         rest = [f for f in self.old if f["key"] not in new_keys]
         self.n_identical, self.n_no_match, self.n_no_slot = len(self.old) - len(rest), 0, 0
@@ -219,9 +227,18 @@ class FactDiff:
         r = p["replaced"]
         return p["similarity"] > self.direct_cos and len(r) == 1 and r[0]["verdict"] is False
 
+    def _already_in_old(self, p: dict) -> bool:
+        """The closest revised fact links two entities the original graph already
+        links (by any relation), and not the two entities of the original fact."""
+        new = (p["new"]["subject"], p["new"]["object"])
+        if new == (p["old"]["subject"], p["old"]["object"]):
+            return False                 # only the relation / time / location differ: kept
+        return new in self._old_ends
+
     def confirm_candidates(self) -> list[int]:
         # a filter answer still unreadable after the retry passes the pair on
-        return [i for i, p in enumerate(self.pairs) if p["filter"] in ("B", None) or self._direct(p)]
+        return [i for i, p in enumerate(self.pairs)
+                if (p["filter"] in ("B", None) or self._direct(p)) and not self._already_in_old(p)]
 
     def confirm_prompts(self, retry: bool = False) -> list[str]:
         self._jobs = [i for i in self.confirm_candidates() if not retry or self.pairs[i]["confirm"] is None]
@@ -286,6 +303,8 @@ class FactDiff:
                 **{f"fact_filter_{x}": sum(p["filter"] == x for p in ps) for x in "ABC"},
                 "fact_filter_unanswered": sum(p["filter"] is None for p in ps),
                 "fact_direct": sum(1 for i in conf if ps[i]["filter"] != "B" and self._direct(ps[i])),
+                "fact_already_in_old": sum(1 for p in ps if (p["filter"] in ("B", None) or self._direct(p))
+                                           and self._already_in_old(p)),
                 "fact_confirm_asked": len(conf),
                 **{f"fact_confirm_{x}": sum(ps[i]["confirm"] == x for i in conf) for x in "ABC"},
                 "fact_confirm_unanswered": sum(ps[i]["confirm"] is None for i in conf),
