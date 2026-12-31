@@ -512,13 +512,11 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
 
     titles_of = {u["key"]: titles[u["key"][0]] for u in with_hunks}
 
-    # ---- 4a. paraphrase gate (kgc/paraphrase.py, no SLM): a PARAPHRASE section skips the rules ----
+    # ---- 4a. paraphrase gate (kgc/paraphrase.py: the two graphs only, no SLM): a PARAPHRASE section skips the rules ----
     gate = {}
     if args.paraphrase_gate:
         from kgc.paraphrase import ParaphraseCheck
-        unit_of = {u["key"]: u for u in with_hunks}
-        gate = {k: ParaphraseCheck(*sd._raw, unit_of[k]["section"], unit_of[k]["hunks"], unit_of[k]["new"], kg_embed,
-                                   tau=args.paraphrase_tau, cos_threshold=args.node_ask_threshold,
+        gate = {k: ParaphraseCheck(*sd._raw, kg_embed, tau=args.paraphrase_tau, cos_threshold=args.node_ask_threshold,
                                    fuzzy_threshold=args.node_fuzzy_threshold)
                 for k, sd in diffs.items()}
     ruled = {k: sd for k, sd in diffs.items() if k not in gate or not gate[k].is_paraphrase}
@@ -720,9 +718,9 @@ def main():
                     help="--label kg: an original statement left apart and its closest revised one above this "
                          "cosine -> one yes/no SLM question; only a 'no' gives EVENT_CONFLICT")
     ap.add_argument("--paraphrase-gate", action=argparse.BooleanOptionalAction, default=cfg["PARAPHRASE_GATE"],
-                    help="--label kg: decide PARAPHRASE first, without the SLM (kgc/paraphrase.py: sentence "
-                         "embeddings, kept dates / numbers / names); only the other sections go to the conflict rules "
-                         "(--no-paraphrase-gate: the rules alone)")
+                    help="--label kg: decide PARAPHRASE first, on the two graphs only, without the SLM "
+                         "(kgc/paraphrase.py: share of original typed nodes still in the revised graph); only the other "
+                         "sections go to the conflict rules (--no-paraphrase-gate: the rules alone)")
     ap.add_argument("--paraphrase-tau", type=float, default=cfg["PARAPHRASE_TAU"],
                     help="--label kg: S >= this -> PARAPHRASE (fixed, not tuned)")
     ap.add_argument("--check-max-tokens", type=int, default=cfg["CHECK_MAX_TOKENS"],
