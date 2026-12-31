@@ -208,6 +208,45 @@ REVISED text: "{new_text}"
 Does the REVISED text still state these facts (worded the same or differently)? """ + MEANING_REMINDER + """ Answer only yes or no."""
 
 
+# ---- --label kg: paraphrase gate (kgc/paraphrase.py, .docs/paraphase_detection.md) ----
+# The gate compares the two small graphs only: the questions show names and facts
+# of the graphs, never the sentences. Each answer is one word.
+PARA_ENTITY_PROMPT = """Two knowledge graphs were extracted from two revisions of the section "{section}" of the Wikipedia article "{title}".
+
+Entity of graph A: "{old}"
+Its facts in graph A:
+{old_facts}
+Entity of graph B: "{new}"
+Its facts in graph B:
+{new_facts}
+
+Do the two names refer to the same {what}? """ + MEANING_REMINDER + """ Answer only yes or no."""
+
+PARA_ENTITY_WHAT = "entity, only worded differently (an added or dropped word, a synonym, a short or a full form)"
+PARA_PLACE_WHAT = "place (worded differently, or one place inside the other, such as a town and its province)"
+
+PARA_RELATION_PROMPT = """Compare two relations of knowledge graphs; A and B stand for any two entities.
+
+Fact 1: A — {old} — B
+Relation 2: {new}
+
+Answer with one word:
+SAME if "A — {new} — B" states fact 1 (worded differently or with more detail) and "B — {new} — A" does not;
+INVERSE if "B — {new} — A" states fact 1 and "A — {new} — B" does not;
+BOTH if either direction states fact 1 (a symmetric relation, such as "fought against");
+OPPOSITE if "A — {new} — B" contradicts fact 1 (a negation or an opposite meaning);
+NONE otherwise (another meaning)."""
+
+PARA_FUNCTIONAL_PROMPT = """A knowledge graph of the Wikipedia article "{title}" states: {fact}
+
+Can "{head}" be in the relation "{relation}" with only one entity, so that the same fact with another entity in place of "{tail}" would contradict it (as "born in": one place only)? Answer only yes or no."""
+
+PARA_PATH_PROMPT = """A knowledge graph extracted from a revision of the section "{section}" of the Wikipedia article "{title}" states:
+{path}
+
+Do these facts together state: {claim}? """ + MEANING_REMINDER + """ Answer only yes or no."""
+
+
 # ---- --label kg, --edit-scope joint (default): one call extracts both sides of an edit ----
 # The old KGC fact rules, applied to the ORIGINAL and the REVISED changed sentences
 # in the same answer, so that the two small graphs name the same things the same

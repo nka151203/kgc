@@ -498,7 +498,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         check_params["temperature"] = args.check_temperature
     n_check_fail = 0
 
-    def ask(jobs, label):
+    def ask(jobs, label, parse=parse_yes_no):
         nonlocal n_check_fail
         flat = [(k, i, p) for k, ps in jobs.items() for i, p in enumerate(ps)]
         res = run_pool(lambda job: llm.complete(job[2], **check_params), flat, args.workers, label) if flat else []
@@ -507,13 +507,34 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
             if isinstance(r, Exception):
                 n_check_fail += 1
             else:
-                answers[k][i] = parse_yes_no(r[0])
+                answers[k][i] = parse(r[0])
         return answers
 
     titles_of = {u["key"]: titles[u["key"][0]] for u in with_hunks}
+
+    # ---- 4a. paraphrase gate (kgc/paraphrase.py): the graphs alone; a PARAPHRASE section skips the rules ----
+    gate = {}
+    if args.paraphrase_gate:
+        from kgc.paraphrase import ParaphraseCheck, parse_relation
+        unit_of = {u["key"]: u for u in with_hunks}
+        gate = {k: ParaphraseCheck(*sd._raw, unit_of[k]["section"], unit_of[k]["hunks"], unit_of[k]["new"], kg_embed,
+                                   tau=args.paraphrase_tau, merge_threshold=args.edge_merge_threshold)
+                for k, sd in diffs.items()}
+        ans = ask({k: pc.entity_prompts(titles_of[k]) for k, pc in gate.items()}, "paraphrase: same-entity")
+        for k, pc in gate.items():
+            pc.set_entity_answers(ans[k])
+        ans = ask({k: pc.relation_prompts(titles_of[k]) for k, pc in gate.items()}, "paraphrase: relation",
+                  parse=parse_relation)
+        for k, pc in gate.items():
+            pc.set_relation_answers(ans[k])
+        ans = ask({k: pc.final_prompts(titles_of[k]) for k, pc in gate.items()}, "paraphrase: functional / path")
+        for k, pc in gate.items():
+            pc.set_final_answers(ans[k])
+    ruled = {k: sd for k, sd in diffs.items() if k not in gate or not gate[k].is_paraphrase}
+
     # graph alignment first: original-only / revised-only nodes with close names -> "same entity?"
-    node_answers = ask({k: sd.node_prompts(titles_of[k]) for k, sd in diffs.items()}, "same-entity")
-    for k, sd in diffs.items():
+    node_answers = ask({k: sd.node_prompts(titles_of[k]) for k, sd in ruled.items()}, "same-entity")
+    for k, sd in ruled.items():
         sd.set_node_answers(node_answers[k])
     # then, in one round: substitutions code could not decide ("same entity?" /
     # "same place?"), statements left apart between two kept nodes ("can both be
@@ -522,13 +543,13 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     # qualifiers need the statement groups of edge_prompts, removal skips the
     # qualifiers already compared.
     jobs, cuts = {}, {}
-    for k, sd in diffs.items():
+    for k, sd in ruled.items():
         v, e = sd.verify_prompts(titles_of[k]), sd.edge_prompts(titles_of[k])
         q, r = sd.qualifier_prompts(titles_of[k]), sd.removal_prompts(titles_of[k])
         cuts[k] = (len(v), len(v) + len(e), len(v) + len(e) + len(q))
         jobs[k] = v + e + q + r
     answers = ask(jobs, "same-entity / same-relation / same-place / still-stated")
-    for k, sd in diffs.items():
+    for k, sd in ruled.items():
         a, b, c = cuts[k]
         sd.set_verify_answers(answers[k][:a])
         sd.set_edge_answers(answers[k][a:b])
@@ -540,15 +561,21 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     with (run_dir / "predictions.jsonl").open("w", encoding="utf-8") as f:
         for u in units:
             d, v, sec = u["key"]
-            sd = diffs.get(u["key"])
+            sd, pc = diffs.get(u["key"]), gate.get(u["key"])
             findings = sd.findings() if sd else []
+            if pc is not None:
+                if pc.is_paraphrase:
+                    findings = []                          # the gate decided: no rule was asked
+                elif not findings:
+                    findings = [pc.fallback_finding()]     # NOT_PARAPHRASE, the rules found nothing
             ranked = section_labels(findings, single=args.single_label)
             pred_by_section[u["key"]] = set(ranked) or {NO_CHANGE}
             rec = {"key": u["key"], "pred": ranked or [NO_CHANGE], "match_type": u["match_type"],
-                   "hunks": u["hunks"], "graph": sd.stats() if sd else None, "findings": findings}
+                   "hunks": u["hunks"], "graph": sd.stats() if sd else None, "findings": findings,
+                   "paraphrase": pc.result() if pc is not None else None}
             records.append(rec)
             f.write(json.dumps({"doc_key": d, "version": v, "section": sec, **{k: rec[k] for k in
-                                ("match_type", "pred", "hunks", "graph", "findings")}},
+                                ("match_type", "pred", "hunks", "graph", "findings", "paraphrase")}},
                                ensure_ascii=False) + "\n")
     para_preds = project_to_paragraphs(annotations, pred_by_section, sections)
     with (run_dir / "paragraph_predictions.jsonl").open("w", encoding="utf-8") as f:
@@ -564,6 +591,10 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     graph_totals = Counter()
     for sd in diffs.values():
         graph_totals.update(sd.stats())
+    for pc in gate.values():
+        graph_totals.update(pc.stats())
+    if gate:
+        report["paraphrase_gate"] = paraphrase_report(annotations, para_section, gate, args.paraphrase_tau)
     report["run"] = {
         "llm_model": os.environ.get("LLM_MODEL_NAME"),
         "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME") if embedder else None,
@@ -578,6 +609,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
                                                  "context_sentences", "chunk_tokens",
                                                  "chunk_overlap", "node_ask_threshold", "node_fuzzy_threshold",
                                                  "node_ask_top_k", "edge_merge_threshold",
+                                                 "paraphrase_gate", "paraphrase_tau",
                                                  "edge_ask_threshold",
                                                  "check_max_tokens", "check_temperature", "no_embed", "title_threshold",
                                                  "content_threshold", "lookback", "linker")},
@@ -586,6 +618,40 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     (run_dir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print_report(report)
     print(f"\nresults: {run_dir}")
+
+
+def paraphrase_report(annotations, para_section, gate, tau) -> dict:
+    """How well the gate's score S separates PARAPHRASE from the other labels on
+    the changed paragraphs of the checked sections (each paragraph gets the S of
+    its section): ROC-AUC and average precision (PR-AUC) do not depend on tau;
+    precision / recall / F1 of PARAPHRASE at tau."""
+    pts = []
+    for a in annotations:
+        if a["text_old"] == a["text_new"]:
+            continue
+        key = (a["doc_key"], a["rev_new_id"], para_section.get((a["doc_key"], a["rev_new_id"], int(a["paragraph_idx"]))))
+        pc = gate.get(key)
+        if pc is not None:
+            pts.append((pc.result()["score"], pc.is_paraphrase, a["error_type"] == "PARAPHRASE"))
+    pos = [s for s, _, y in pts if y]
+    neg = [s for s, _, y in pts if not y]
+    auc = (sum((p > n) + 0.5 * (p == n) for p in pos for n in neg) / (len(pos) * len(neg))
+           if pos and neg else None)
+    ap, tp = 0.0, 0
+    for i, (s, _, y) in enumerate(sorted(pts, key=lambda x: -x[0]), 1):
+        if y:
+            tp += 1
+            ap += tp / i
+    ap = ap / len(pos) if pos else None
+    tp = sum(g and y for _, g, y in pts)
+    npred = sum(g for _, g, _ in pts)
+    prec = tp / npred if npred else 0.0
+    rec = tp / len(pos) if pos else 0.0
+    return {"tau": tau, "sections": len(gate), "paraphrase_sections": sum(pc.is_paraphrase for pc in gate.values()),
+            "paragraphs": len(pts), "gold_paraphrase": len(pos),
+            "roc_auc": None if auc is None else round(auc, 4), "pr_auc": None if ap is None else round(ap, 4),
+            "precision": round(prec, 4), "recall": round(rec, 4),
+            "f1": round(2 * prec * rec / (prec + rec), 4) if prec + rec else 0.0}
 
 
 def temperature(s: str) -> float | None:
@@ -662,6 +728,11 @@ def main():
     ap.add_argument("--edge-ask-threshold", type=float, default=cfg["EDGE_ASK_THRESHOLD"],
                     help="--label kg: an original statement left apart and its closest revised one above this "
                          "cosine -> one yes/no SLM question; only a 'no' gives EVENT_CONFLICT")
+    ap.add_argument("--paraphrase-gate", action=argparse.BooleanOptionalAction, default=cfg["PARAPHRASE_GATE"],
+                    help="--label kg: decide PARAPHRASE first from the two graphs (kgc/paraphrase.py); only the "
+                         "other sections go to the conflict rules (--no-paraphrase-gate: the rules alone)")
+    ap.add_argument("--paraphrase-tau", type=float, default=cfg["PARAPHRASE_TAU"],
+                    help="--label kg: S >= this -> PARAPHRASE (fixed, not tuned)")
     ap.add_argument("--check-max-tokens", type=int, default=cfg["CHECK_MAX_TOKENS"],
                     help="--label kg: cap on each yes/no answer (0 = server default)")
     ap.add_argument("--check-temperature", type=temperature, default=cfg["CHECK_TEMPERATURE"],

@@ -180,6 +180,17 @@ def print_report(report: dict) -> None:
               f"times differ, {g.get('qualifier_location_conflicts', 0)} places differ")
         print(f"  extraction gaps: {g.get('sections_with_unexplained_numbers', 0)} sections with a changed number "
               f"that no extracted node writes")
+        if g.get("paraphrase_checked"):
+            print(f"  paraphrase gate: {g.get('paraphrase_sections', 0)}/{g['paraphrase_checked']} sections PARAPHRASE "
+                  f"(no rule asked); SLM questions: {g.get('slm_paraphrase_entity_checks', 0)} same-entity, "
+                  f"{g.get('slm_paraphrase_relation_checks', 0)} relation, "
+                  f"{g.get('slm_paraphrase_functional_checks', 0)} functional, "
+                  f"{g.get('slm_paraphrase_path_checks', 0)} path")
+    pg = report.get("paraphrase_gate")
+    if pg:
+        print(f"  paraphrase gate vs gold (changed paragraphs of checked sections: {pg['paragraphs']}, "
+              f"{pg['gold_paraphrase']} gold PARAPHRASE): ROC-AUC {pg['roc_auc']}, PR-AUC {pg['pr_auc']}; at tau "
+              f"{pg['tau']}: P {pg['precision']} R {pg['recall']} F1 {pg['f1']}")
     print_standard_report(report)
     d = report["diagnostics"]
     if "rules" in d:                      # --label kg: graph diff

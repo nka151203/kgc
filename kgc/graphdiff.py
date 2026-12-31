@@ -1,5 +1,7 @@
 """
-Labels from the diff of two small graphs (--label kg).
+Labels from the diff of two small graphs (--label kg). With the paraphrase gate on
+(kgc/paraphrase.py, the default), only the sections it finds NOT_PARAPHRASE are
+compared here.
 
 For one changed section, the small LM has extracted (kgc/facts.py, or MiniRAG
 records with --extract records) a graph of the original side G_old (the old
