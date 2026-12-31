@@ -45,16 +45,23 @@ VALUE_RULES = DATE_RULE + """
   null for dates (the object is already in its fixed form), names and other text, also when a name contains a number.
 - time = when the claim holds, in the same date form YYYY-MM-DD-hh:mm, or null."""
 
-FACT_JSON = '''{{"subject": "...", "subject_type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER", "relation": "...", "object": "...", "object_type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER", "time": "... or X", "location": "... or X"}}'''
+FACT_JSON = '''{{"subject": "...", "subject_type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER", "relation": "English verb phrase", "object": "...", "object_type": "TIME|PERSON|LOCATION|QUANTITY|EVENT|OTHER", "time": "... or X", "location": "... or X"}}'''
 
 # The field rules shared by every fact extraction prompt ({types}: type_definitions(short=True)).
-FIELD_RULES = """- subject_type, object_type = what each entity is: type T when a T_CONFLICT would alter it.
+FIELD_RULES = """- relation is ALWAYS in English, even when the text is not: a short verb phrase that keeps the exact meaning
+  (a negation, a modality or a direction stays in it). "tấn công" -> "attacked", "chịu thương vong" -> "suffered
+  casualties", "không thể chiếm" -> "could not capture", "do ... chỉ huy" -> "commanded by". Never in the text's
+  language.
+- subject_type, object_type = what each entity is: type T when a T_CONFLICT would alter it.
 {types}
   OTHER = anything else.
 - subject = the entity or event the detail is about, named fully (not "the event"); object = the detail itself.
   Both in the text's language, names copied as written; dates and quantities in the fixed forms below.
-- relation = a short English verb phrase ("attacked", "commanded by", "took place on", "did not capture"), whatever
-  the text's language, keeping its exact meaning: a negation, a modality or a direction stays in it."""
+- subject and object are entities (a name or noun phrase), never an action, goal or clause: its verb goes into the
+  relation, what it acts on is the object, one fact per action. "Sư đoàn 5 tuyên bố tiêu diệt 1.200 quân" ->
+  ("Sư đoàn 5", "claimed to kill", "1200|quân"); "Việc Sư đoàn 5 mở Chiến dịch Tây Nguyên" -> ("Sư đoàn 5",
+  "launched", "Chiến dịch Tây Nguyên"). The object never repeats the relation. A state with no other entity
+  ("căn cứ thất thủ"): relation "had outcome", object "thất thủ", type OTHER."""
 
 EXTRACT_PROMPT = """You extract atomic factual claims from one unit of the Wikipedia article "{title}" (section "{section}"). The unit is a {kind}.
 

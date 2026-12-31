@@ -50,10 +50,19 @@ def _qualifier(v) -> str | None:
     return None if s is None or set(s.upper()) <= {"X", " ", "-"} else s
 
 
+_PLACEHOLDERS = {"true", "false", "n/a", "na", "unknown"}
+
+
+def _entity(v) -> str | None:
+    """A subject or object: None when the LM wrote no entity but a placeholder ("X", "-", "TRUE", "unknown")."""
+    s = _qualifier(v)
+    return None if s is None or s.lower() in _PLACEHOLDERS else s
+
+
 def _fact(f) -> dict | None:
     if not isinstance(f, dict):
         return None
-    subj, obj = _null(f.get("subject")), _null(f.get("object"))
+    subj, obj = _entity(f.get("subject")), _entity(f.get("object"))
     if not subj or not obj:
         return None
     def typ(key):
