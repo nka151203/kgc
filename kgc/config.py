@@ -31,8 +31,11 @@ EXTRACT_TEMPERATURE = 0.0    # temperature of each extraction request (greedy: t
                              # facts); None = not sent, the server's default. The yes/no questions are not changed
 
 # ---- graph diff (kgc/graphdiff.py) ----
-NODE_ASK_THRESHOLD = 0.7     # graph alignment: an original-only and a revised-only node whose names have an
+NODE_ASK_THRESHOLD = 0.75    # graph alignment: an original-only and a revised-only node whose names have an
                              # embedding cosine above this -> one yes/no SLM question ("same entity?")
+NODE_FUZZY_THRESHOLD = 0.5   # ... and whose normalized names (canon_name) also have a character fuzzy score
+                             # (difflib ratio, 0-1) above this: a high cosine alone pairs different entities of the
+                             # same kind ("Hải Phòng" / "Đông Hà": cosine 0.82, fuzzy 0.25)
 NODE_ASK_TOP_K = 2           # at most this many candidates (best cosine first) asked per original-only node
 EDGE_MERGE_THRESHOLD = 0.95   # statements between two nodes merge above this relation cosine;
                              # also the "same relation" bar of a substitution

@@ -40,7 +40,9 @@ def run_flags(run: dict) -> list[str]:
     flags = ["--versions", *run["versions"], "--limit-docs", str(run["docs"])]
     if not run.get("single_label", True):
         flags.append("--multi-label")
-    params = {"extract_temperature": None, **run["params"]}    # runs before the setting sent no temperature
+    # settings added later, at the value that reproduces runs made before them:
+    # no temperature sent, no fuzzy gate on graph alignment
+    params = {"extract_temperature": None, "node_fuzzy_threshold": -1.0, **run["params"]}
     for k, v in params.items():
         flag = "--" + k.replace("_", "-")
         if isinstance(v, bool):
@@ -132,7 +134,7 @@ def graph_pair(sd, findings: list) -> dict:
     return {"old": statements(g0), "new": statements(g1),
             "to": {g0.names[k]: g0.node_type(k) for k in g0.names},
             "tn": {g1.names[k]: g1.node_type(k) for k in g1.names},
-            "nq": [[g0.names[j["old"]], g1.names.get(j["new"], j["new"]), j["similarity"], j["same"]]
+            "nq": [[g0.names[j["old"]], g1.names.get(j["new"], j["new"]), j["similarity"], j["same"], j.get("fuzzy")]
                    for j in sd.node_jobs],
             "find": [{k: f.get(k) for k in ("rule", "label", "old", "new")} for f in findings]}
 

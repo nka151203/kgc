@@ -19,7 +19,9 @@ sentences only (no infobox in the prompt).
   1b. align nodes  graph alignment: an original-only and a revised-only node
                    (not time: dates are compared by value; compatible types)
                    whose names have an embedding cosine > --node-ask-threshold
-                   (0.7), the best --node-ask-top-k (2) per original node ->
+                   (0.75) and a fuzzy score of the normalized names (difflib
+                   ratio) > --node-fuzzy-threshold (0.5), the best
+                   --node-ask-top-k (2) per original node ->
                    one yes/no SLM question ("same entity?", with the sentence
                    of each). Yes answers are matched 1:1, best cosine first,
                    and merged.
@@ -79,6 +81,11 @@ from common.diff import split_sentences
 from .prompts import (DELETED_TEXT, NONE_TEXT, SAME_ENTITY_PROMPT, SAME_PLACE_PROMPT, SAME_RELATION_PROMPT,
                       STILL_STATED_PROMPT)
 from .values import compatible, date_numbers, date_tagged, decide, parse_value, time_shift
+
+
+def fuzzy_score(a: str, b: str) -> float:
+    """Character similarity (difflib ratio, 0-1) of two normalized names (canon_name)."""
+    return difflib.SequenceMatcher(None, canon_name(a), canon_name(b), autojunk=False).ratio()
 
 _WORD = re.compile(r"\[\^\d+\]|\w+", flags=re.UNICODE)
 _MARKER = re.compile(r"\[\^\d+\]")
@@ -186,11 +193,13 @@ class SectionDiff:
                  hunks: list[dict], new_text: str, embed_fn,
                  edge_merge_threshold: float = C.EDGE_MERGE_THRESHOLD,
                  edge_ask_threshold: float = C.EDGE_ASK_THRESHOLD,
-                 node_ask_threshold: float = C.NODE_ASK_THRESHOLD, node_ask_top_k: int = C.NODE_ASK_TOP_K):
+                 node_ask_threshold: float = C.NODE_ASK_THRESHOLD, node_ask_top_k: int = C.NODE_ASK_TOP_K,
+                 node_fuzzy_threshold: float = C.NODE_FUZZY_THRESHOLD):
         self.hunks, self.new_text, self.new_section = hunks, new_text, new_section
         self.embed_fn, self.edge_merge_threshold, self.edge_ask_threshold = \
             embed_fn, edge_merge_threshold, edge_ask_threshold
         self.node_ask_threshold, self.node_ask_top_k = node_ask_threshold, node_ask_top_k
+        self.node_fuzzy_threshold = node_fuzzy_threshold
         self.changed = _changed_words(hunks)
         self._raw = (g_old, g_new)
         # 1. a node is its normalized name: identical names are already one node
@@ -203,7 +212,8 @@ class SectionDiff:
 
     # ---- graph alignment: original-only / revised-only nodes the SLM says are the same ----
     # Candidates: not time (dates are compared by value), compatible types, name
-    # cosine > node_ask_threshold, the best node_ask_top_k per original-only node.
+    # cosine > node_ask_threshold and fuzzy score of the normalized names >
+    # node_fuzzy_threshold, the best node_ask_top_k per original-only node.
     # Numbers in the names are not compared by code: the SLM sees both sentences.
     # Yes answers are matched 1:1, best cosine first.
     def node_prompts(self, title: str) -> list[str]:
@@ -222,10 +232,14 @@ class SectionDiff:
                 if not _pair_type(self.eo[a]["type"], self.en[b]["type"])[0]:
                     continue
                 s = _dot(vec[self.eo[a]["name"]], vec[self.en[b]["name"]])
-                if s > self.node_ask_threshold:
-                    cands.append((s, b))
-            for s, b in sorted(cands, key=lambda c: (-c[0], c[1]))[:self.node_ask_top_k]:
-                self.node_jobs.append({"old": a, "new": b, "similarity": round(s, 3), "same": None})
+                if s <= self.node_ask_threshold:
+                    continue
+                f = fuzzy_score(self.eo[a]["name"], self.en[b]["name"])
+                if f > self.node_fuzzy_threshold:
+                    cands.append((s, b, f))
+            for s, b, f in sorted(cands, key=lambda c: (-c[0], c[1]))[:self.node_ask_top_k]:
+                self.node_jobs.append({"old": a, "new": b, "similarity": round(s, 3), "fuzzy": round(f, 3),
+                                       "same": None})
         return [self._entity_prompt(title, j["old"], j["new"]) for j in self.node_jobs]
 
     def _entity_prompt(self, title: str, t: str, u: str, place: bool = False) -> str:

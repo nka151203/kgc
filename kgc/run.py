@@ -32,7 +32,8 @@ every label comes from the diff of two small graphs.
                 --max-tokens caps each answer.
   4. graph diff (kgc/graphdiff.py): a node is its normalized name (only
                 identical names are one node), then nodes aligned by the SLM
-                (name cosine > --node-ask-threshold 0.7: "same entity?", with
+                (name cosine > --node-ask-threshold 0.75 and name fuzzy score >
+                --node-fuzzy-threshold 0.5: "same entity?", with
                 the sentence of each). Every fact keeps the hunks it was
                 extracted from ("in a changed sentence?"). No surface rule
                 gives a label: an old-only node replaced by a new-only one ->
@@ -488,7 +489,8 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
                                       edge_merge_threshold=args.edge_merge_threshold,
                                       edge_ask_threshold=args.edge_ask_threshold,
                                       node_ask_threshold=args.node_ask_threshold,
-                                      node_ask_top_k=args.node_ask_top_k)
+                                      node_ask_top_k=args.node_ask_top_k,
+                                      node_fuzzy_threshold=args.node_fuzzy_threshold)
 
     # ---- 4. yes/no questions to the SLM: statements left apart between two kept nodes ----
     check_params = {"max_tokens": args.check_max_tokens} if args.check_max_tokens else {}
@@ -572,7 +574,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         "config": args.config_file,
         "params": {k: getattr(args, k) for k in ("extract", "max_tokens", "extract_temperature", "edit_scope",
                                                  "context_sentences", "chunk_tokens",
-                                                 "chunk_overlap", "node_ask_threshold",
+                                                 "chunk_overlap", "node_ask_threshold", "node_fuzzy_threshold",
                                                  "node_ask_top_k", "edge_merge_threshold",
                                                  "edge_ask_threshold",
                                                  "check_max_tokens", "no_embed", "title_threshold",
@@ -649,6 +651,8 @@ def main():
     ap.add_argument("--node-ask-threshold", type=float, default=cfg["NODE_ASK_THRESHOLD"],
                     help="--label kg: an original-only and a revised-only node with a name cosine above this -> "
                          "one yes/no SLM question (same entity?)")
+    ap.add_argument("--node-fuzzy-threshold", type=float, default=cfg["NODE_FUZZY_THRESHOLD"],
+                    help="--label kg: ... and a fuzzy score (difflib ratio) of the normalized names above this")
     ap.add_argument("--node-ask-top-k", type=int, default=cfg["NODE_ASK_TOP_K"],
                     help="--label kg: candidates asked per original-only node (best cosine first)")
     ap.add_argument("--edge-merge-threshold", type=float, default=cfg["EDGE_MERGE_THRESHOLD"],
