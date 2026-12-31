@@ -208,6 +208,23 @@ REVISED text: "{new_text}"
 Does the REVISED text still state these facts (worded the same or differently)? """ + MEANING_REMINDER + """ Answer only yes or no."""
 
 
+# ---- --label kg: confirmation of each finding of the graph rules (kgc/confirm.py) ----
+# The graph says where and which label; the SLM only answers A / B / C for that detail.
+CONFIRM_PROMPT = """An editor revised a passage of a Wikipedia article.
+
+ORIGINAL: "{old_text}"
+REVISED: "{new_text}"
+
+An automatic comparison suspects this change, and it is often wrong:
+{change}
+
+Read both passages. What happened to this detail of the ORIGINAL?
+A = the same: reworded, reordered, a synonym, a short or full name, a number or date written another way, or detail added
+B = contradicted: the REVISED puts a different person, place, date, number or an opposite action where the ORIGINAL had this one
+C = lost: the REVISED does not say it any more, in any wording
+Answer only A, B or C."""
+
+
 # ---- --label kg, --edit-scope joint (default): one call extracts both sides of an edit ----
 # The old KGC fact rules, applied to the ORIGINAL and the REVISED changed sentences
 # in the same answer, so that the two small graphs name the same things the same

@@ -31,8 +31,11 @@ EXTRACT_TEMPERATURE = 0.0    # temperature of each extraction request (greedy: t
                              # facts); None = not sent, the server's default
 
 # ---- paraphrase gate (kgc/paraphrase.py), before the conflict rules ----
-PARAPHRASE_GATE = True       # True: a section the gate finds a paraphrase gets PARAPHRASE and no conflict rule
-                             # is asked; False: the rules alone (older runs). The two graphs only (no text, no SLM),
+CONFIRM = True               # after the graph rules: every finding with a label (not a lost citation) is shown to
+                             # the SLM with its sentences, one multiple-choice question (A same / B contradicted /
+                             # C lost); only B keeps it (kgc/confirm.py). No finding left -> PARAPHRASE
+PARAPHRASE_GATE = False      # ablation (replaced by CONFIRM): True = a section the gate finds a paraphrase gets
+                             # PARAPHRASE and no conflict rule is asked. The two graphs only (no text, no SLM),
                              # names matched with NODE_ASK_THRESHOLD (cosine) and NODE_FUZZY_THRESHOLD (fuzzy) below
 PARAPHRASE_TAU = 0.8         # S = share of original typed nodes matched * (no value changed) >= this -> PARAPHRASE.
                              # Fixed, not tuned on the gold labels (the AUC of S is reported, it does not depend on it)

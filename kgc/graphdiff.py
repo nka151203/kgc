@@ -543,7 +543,7 @@ class SectionDiff:
                     if not same_direction or items[i]["src"] == items[j]["src"]), default=-1.0)
 
     def _group_touched(self, grp: dict, root: int, side: str) -> bool:
-        return any(self._edge_touched(grp["items"][i], side) for i in self._members(grp)[root])
+        return any(self._edge_touched(grp["items"][i], side) for i in self._members(grp)[self._find(grp, root)])
 
     @staticmethod
     def _statement(it: dict) -> str:
@@ -782,7 +782,8 @@ class SectionDiff:
     def _group_hunks(self, grp: dict, root: int, side: str) -> set:
         """The changed hunks the merged statements of ``root`` were extracted from."""
         k = 0 if side == "old" else 1
-        return {i for m in self._members(grp)[root] for i in (grp["items"][m].get("origins") or ())
+        # root may have been merged into another statement since (a "yes" answer): its group now
+        return {i for m in self._members(grp)[self._find(grp, root)] for i in (grp["items"][m].get("origins") or ())
                 if i < len(self.hunks) and self.changed[i][k]}
 
     def unexplained_numbers(self) -> dict:

@@ -41,13 +41,13 @@ def run_flags(run: dict) -> list[str]:
     if not run.get("single_label", True):
         flags.append("--multi-label")
     # settings added later, at the value that reproduces runs made before them:
-    # no temperature sent, no fuzzy gate on graph alignment, no paraphrase gate
+    # no temperature sent, no fuzzy gate on graph alignment, no paraphrase gate, no confirmation
     params = {"extract_temperature": None, "check_temperature": None, "node_fuzzy_threshold": -1.0,
-              "paraphrase_gate": False, **run["params"]}
+              "paraphrase_gate": False, "confirm": False, **run["params"]}
     for k, v in params.items():
         flag = "--" + k.replace("_", "-")
-        if k == "paraphrase_gate":                   # on by default: off must be said
-            flags += [flag if v else "--no-paraphrase-gate"]
+        if k in ("paraphrase_gate", "confirm"):      # either may be on by default: say both ways
+            flags += [flag if v else f"--no-{k.replace('_', '-')}"]
         elif isinstance(v, bool):
             flags += [flag] if v else []
         elif v is not None:

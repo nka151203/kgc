@@ -498,7 +498,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         check_params["temperature"] = args.check_temperature
     n_check_fail = 0
 
-    def ask(jobs, label):
+    def ask(jobs, label, parse=parse_yes_no):
         nonlocal n_check_fail
         flat = [(k, i, p) for k, ps in jobs.items() for i, p in enumerate(ps)]
         res = run_pool(lambda job: llm.complete(job[2], **check_params), flat, args.workers, label) if flat else []
@@ -507,7 +507,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
             if isinstance(r, Exception):
                 n_check_fail += 1
             else:
-                answers[k][i] = parse_yes_no(r[0])
+                answers[k][i] = parse(r[0])
         return answers
 
     titles_of = {u["key"]: titles[u["key"][0]] for u in with_hunks}
@@ -545,13 +545,30 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         sd.set_qualifier_answers(answers[k][b:c])
         sd.set_removal_answers(answers[k][c:])
 
+    # ---- 4b. confirmation (kgc/confirm.py): each finding of the rules -> A / B / C, only B is kept ----
+    found = {k: sd.findings() for k, sd in ruled.items()}
+    confirm_counts = Counter()
+    if args.confirm:
+        from kgc.confirm import confirm_prompt, needs_confirm, parse_choice
+        hunks_of = {u["key"]: u["hunks"] for u in with_hunks}
+        todo = {k: [f for f in fs if needs_confirm(f)] for k, fs in found.items()}
+        choices = ask({k: [confirm_prompt(f, hunks_of[k]) for f in fs] for k, fs in todo.items()}, "confirm",
+                      parse=parse_choice)
+        for k, fs in todo.items():
+            for f, c in zip(fs, choices[k]):
+                f["confirm"] = c
+                confirm_counts[c or "unanswered"] += 1
+                confirm_counts[f"{f['rule']}:{c or 'unanswered'}"] += 1
+            # B (contradicted) is kept; no readable answer is kept too (not taken as A)
+            found[k] = [f for f in found[k] if not needs_confirm(f) or f["confirm"] in ("B", None)]
+
     # ---- 5. labels ----
     pred_by_section, records = {}, []
     with (run_dir / "predictions.jsonl").open("w", encoding="utf-8") as f:
         for u in units:
             d, v, sec = u["key"]
             sd, pc = diffs.get(u["key"]), gate.get(u["key"])
-            findings = sd.findings() if sd else []
+            findings = found[u["key"]] if u["key"] in found else (sd.findings() if sd else [])
             if pc is not None:
                 if pc.is_paraphrase:
                     findings = []                          # the gate decided: no rule was asked
@@ -593,12 +610,15 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         "edit_requests": len(prompts), "empty_extractions": n_empty, "request_failures": n_request_fail,
         "answers_at_max_tokens": n_capped, "salvaged_answers": n_salvaged, "check_failures": n_check_fail,
         "graph": dict(graph_totals),
+        "confirm": {"asked": sum(v for k, v in confirm_counts.items() if ":" not in k),
+                    **{k: v for k, v in sorted(confirm_counts.items()) if ":" not in k},
+                    "by_rule": {k: v for k, v in sorted(confirm_counts.items()) if ":" in k}} if args.confirm else None,
         "config": args.config_file,
         "params": {k: getattr(args, k) for k in ("extract", "max_tokens", "extract_temperature", "edit_scope",
                                                  "context_sentences", "chunk_tokens",
                                                  "chunk_overlap", "node_ask_threshold", "node_fuzzy_threshold",
                                                  "node_ask_top_k", "edge_merge_threshold",
-                                                 "paraphrase_gate", "paraphrase_tau",
+                                                 "confirm", "paraphrase_gate", "paraphrase_tau",
                                                  "edge_ask_threshold",
                                                  "check_max_tokens", "check_temperature", "no_embed", "title_threshold",
                                                  "content_threshold", "lookback", "linker")},
@@ -721,6 +741,10 @@ def main():
                     help="--label kg: decide PARAPHRASE first, on the two graphs only, without the SLM "
                          "(kgc/paraphrase.py: share of original typed nodes still in the revised graph); only the other "
                          "sections go to the conflict rules (--no-paraphrase-gate: the rules alone)")
+    ap.add_argument("--confirm", action=argparse.BooleanOptionalAction, default=cfg["CONFIRM"],
+                    help="--label kg: every finding of the graph rules (but a lost citation) -> one SLM question "
+                         "with its sentences, A same / B contradicted / C lost; only B is kept (--no-confirm: the "
+                         "rules alone)")
     ap.add_argument("--paraphrase-tau", type=float, default=cfg["PARAPHRASE_TAU"],
                     help="--label kg: S >= this -> PARAPHRASE (fixed, not tuned)")
     ap.add_argument("--check-max-tokens", type=int, default=cfg["CHECK_MAX_TOKENS"],

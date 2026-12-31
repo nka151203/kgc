@@ -183,6 +183,10 @@ def print_report(report: dict) -> None:
         if g.get("paraphrase_checked"):
             print(f"  paraphrase gate (no SLM): {g.get('paraphrase_sections', 0)}/{g['paraphrase_checked']} sections "
                   f"PARAPHRASE (no rule asked)")
+    cf = (report.get("run") or {}).get("confirm")
+    if cf:
+        print(f"  confirmation of the findings (SLM A same / B contradicted / C lost; only B kept): {cf['asked']} asked, "
+              f"A={cf.get('A', 0)} B={cf.get('B', 0)} C={cf.get('C', 0)} unanswered={cf.get('unanswered', 0)} (kept)")
     pg = report.get("paraphrase_gate")
     if pg:
         print(f"  paraphrase gate vs gold (changed paragraphs of checked sections: {pg['paragraphs']}, "

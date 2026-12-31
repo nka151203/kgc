@@ -25,8 +25,9 @@ CDC/
 │   ├── facts.py              # trích fact (định dạng KGC cũ) -> node + cạnh của đồ thị
 │   ├── joint.py              # trích câu bị sửa: mỗi bên 1 request (split, mặc định) hoặc chung 1 request (joint)
 │   ├── minirag.py            # đồ thị thực thể–section (gộp theo tên); record MiniRAG cho --extract records
-│   ├── paraphrase.py         # cổng paraphrase (chạy trước, chỉ hai đồ thị, không SLM): tỷ lệ node có loại còn khớp
-│   ├── graphdiff.py          # so hai đồ thị của chỗ sửa: node theo tên chuẩn hóa, gióng node, gộp cạnh, thay thế -> nhãn (section không qua cổng)
+│   ├── paraphrase.py         # ablation: cổng paraphrase chạy trước (chỉ hai đồ thị, không SLM), mặc định tắt
+│   ├── confirm.py            # xác nhận sau luật: SLM trả lời A giống / B mâu thuẫn / C mất cho từng phát hiện, chỉ giữ B
+│   ├── graphdiff.py          # so hai đồ thị của chỗ sửa: node theo tên chuẩn hóa, gióng node, gộp cạnh, thay thế -> các phát hiện
 │   ├── values.py             # so giá trị ngày / khoảng thời gian / số đã chuẩn hóa
 │   └── ...                   # graph.py, compare.py, extract.py, verify.py: cho --label llm
 ├── baseline/
@@ -231,7 +232,7 @@ Mục tiêu là chạy được với **SLM**. WikiSTAR đưa nguyên section c�
      - **So hai số lượng** (`decide`): khác đơn vị → code không quyết, hỏi SLM "cùng thực thể?". Cùng đơn vị: số / số bằng nhau, khoảng / khoảng cùng hai đầu, số / khoảng nằm trong. Bằng nhau theo cách đọc thường → giống; khác theo mọi cách đọc → QUANTITY_CONFLICT; chỉ bằng nhau theo cách đọc kia (`1,500|km` / `1.5|km`) → hỏi SLM.
    - `--max-tokens` (8192) giới hạn mỗi câu trả lời. JSON bị cắt dở vẫn giữ các fact đã viết xong (với trích chung: fact trước khoá `"new"` thuộc bản cũ, sau đó thuộc bản mới), fact lặp lại chỉ tính một lần. Ablation `--extract records` (chỉ khi trích riêng từng bên): định dạng record của MiniRAG (`kgc/minirag.py`).
    - Node thực thể **nối với node section** nhắc đến nó. Mỗi node mang **tên chuẩn hóa** (`kgc/minirag.py`, `canon_name`): chuẩn hóa Unicode, bỏ dấu câu và ký tự đặc biệt, gộp dấu cách, viết hoa toàn bộ. Dấu tiếng Việt được giữ ("Hà" khác "Hạ"). Cùng tên chuẩn hóa là cùng node. **Riêng thực thể QUANTITY có số thì khoá node là giá trị của nó** (số + chữ đơn vị), để một số viết nhiều cách là một node: "1.200 quân", "1,200 quân", "1200 quân" → `1200 QUÂN` (chỉ chuẩn hóa tên thì dấu chấm thành dấu cách: `1 200 QUÂN` khác `1200 QUÂN`). Chữ đơn vị không được diễn giải: "1.200 lính" là node `1200 LÍNH`, khác node; nếu nó thay chỗ "1200 quân" thì code không tự quyết (khác đơn vị) mà hỏi SLM "cùng thực thể?" kèm hai câu.
-4. **Cổng paraphrase** (`kgc/paraphrase.py`; `--paraphrase-gate`, mặc định bật). Paraphrase là nhãn khó nhất ở các lần chạy thật, nên **được quyết trước**: section là `PARAPHRASE` thì nhận nhãn đó và **không luật conflict nào được hỏi**; section `NOT_PARAPHRASE` mới đi tiếp vào bước 5. **Cổng chỉ đọc hai đồ thị**: không đọc văn bản, không gọi SLM. Kế thừa EmbPairSim (*Measuring Graph-to-Graph Semantic Similarity in Knowledge Graphs*, 2026): mỗi thực thể của một đồ thị tìm thực thể khớp nhất ở đồ thị kia, điểm là tỷ lệ thực thể được khớp.
+4. **Cổng paraphrase: ablation, mặc định tắt** (`kgc/paraphrase.py`; `--paraphrase-gate`). Đã được thay bằng bước xác nhận (bước 6): ở lần chạy thật, cổng cho micro-F1 conflict 0,359 (không có cổng: 0,405), chỉ 7/30 section paraphrase đúng. Phần dưới mô tả cổng khi bật. Paraphrase là nhãn khó nhất ở các lần chạy thật, nên **được quyết trước**: section là `PARAPHRASE` thì nhận nhãn đó và **không luật conflict nào được hỏi**; section `NOT_PARAPHRASE` mới đi tiếp vào bước 5. **Cổng chỉ đọc hai đồ thị**: không đọc văn bản, không gọi SLM. Kế thừa EmbPairSim (*Measuring Graph-to-Graph Semantic Similarity in Knowledge Graphs*, 2026): mỗi thực thể của một đồ thị tìm thực thể khớp nhất ở đồ thị kia, điểm là tỷ lệ thực thể được khớp.
 
    Ý tưởng: paraphrase **đổi cách viết nhưng giữ các đơn vị nội dung**; conflict **giữ cách viết nhưng đổi một đơn vị**. Điều chỉnh so với EmbPairSim:
    - **chiều cũ → mới** (định nghĩa PARAPHRASE: mọi fact cũ còn, thêm chi tiết vẫn được); EmbPairSim đi từ đồ thị nhỏ sang đồ thị lớn;
@@ -244,7 +245,7 @@ Mục tiêu là chạy được với **SLM**. WikiSTAR đưa nguyên section c�
    Section `NOT_PARAPHRASE` mà các luật ở bước 5 không tìm thấy gì thì **lấy nhãn từ cổng** (`fallback_finding`): giá trị bị đổi → `TIME_CONFLICT` / `QUANTITY_CONFLICT` (luật `paraphrase_value`); còn lại → `INFO_LOSS` (node cũ không còn; luật `paraphrase_lost`).
 
    `metrics.json` ghi `paraphrase_gate`: số section qua cổng, ROC-AUC và PR-AUC của S (không phụ thuộc τ), precision / recall / F1 của PARAPHRASE tại τ. `predictions.jsonl` ghi kết quả của cổng cho từng section (`paraphrase`: S, tỷ lệ đơn vị khớp, giá trị bị đổi, đơn vị không còn, cặp khớp gần). `--no-paraphrase-gate` cho lại đúng pipeline cũ (chỉ các luật).
-5. **So hai đồ thị** (`kgc/graphdiff.py`, chỉ với section `NOT_PARAPHRASE` khi cổng bật). **Không luật mặt chữ nào tự kết luận nhãn**: code chỉ tự quyết khi so được giá trị đã chuẩn hóa (ngày, số cùng đơn vị); mọi trường hợp khác là câu hỏi có/không cho SLM, kèm câu gốc của bản cũ và bản mới.
+5. **So hai đồ thị** (`kgc/graphdiff.py`; khi bật cổng ở bước 4 thì chỉ với section `NOT_PARAPHRASE`). Mỗi nhãn ở đây là một **nghi vấn**, được xác nhận ở bước 6. **Không luật mặt chữ nào tự kết luận nhãn**: code chỉ tự quyết khi so được giá trị đã chuẩn hóa (ngày, số cùng đơn vị); mọi trường hợp khác là câu hỏi có/không cho SLM, kèm câu gốc của bản cũ và bản mới.
    - **Node** (trong một đồ thị và giữa hai đồ thị): chỉ hai tên chuẩn hóa **giống hệt** mới là một node. Không có fuzzy score, không so số trong tên: `Sư đoàn 304` / `Sư đoàn 308`, `1.200 quân` / `1200 lính` đều là hai node, và chuyện chúng có cùng nghĩa hay không là do SLM trả lời ở các bước sau.
    - **Gióng node** (graph alignment, `--node-ask-threshold` 0,75, `--node-fuzzy-threshold` 0,5, `--node-ask-top-k` 2): sau bước trên, một node chỉ có ở bản cũ và một node chỉ có ở bản mới có thể vẫn là cùng một thực thể, chỉ viết khác ("Chiến tranh Đông Dương" / "cuộc Chiến tranh Đông Dương", độ giống ký tự 0,898; "lực lượng VNDCCH" / "quân đội VNDCCH", 0,781). Code chọn ứng viên: không phải node TIME (ngày được so bằng giá trị), loại tương thích, cosine embedding của hai tên `> 0,75` **và** fuzzy score của hai tên chuẩn hóa (`canon_name`, tỉ lệ giống ký tự của difflib, 0–1) `> 0,5`, tối đa 2 ứng viên tốt nhất cho mỗi node cũ. Cổng fuzzy cần vì cosine cao vẫn ghép hai thực thể khác nhau cùng loại: "Hải Phòng" / "Đông Hà" có cosine 0,82 nhưng fuzzy 0,25. Mỗi ứng viên là **1 câu hỏi có/không** cho SLM (`SAME_ENTITY_PROMPT`), **kèm câu gốc của bản cũ và câu của bản mới** chứa hai tên (code tìm trong các hunk mà node được trích ra) và lời nhắc chung cho mọi câu hỏi: "khác số, ngày, địa điểm hoặc người là khác nghĩa, dù chỉ khác một chữ số hay một cái tên; cùng một số viết cách khác, hoặc từ đồng nghĩa, là cùng nghĩa". Các cặp "có" được ghép 1–1 theo cosine cao nhất trước rồi gộp; sau đó toàn bộ đồ thị được tính lại (node chung, chỗ sửa, thay thế, ghép cặp). SLM chỉ trả lời có/không, không gán nhãn.
    - **Gộp cạnh**: giữa hai node có ở cả hai bản, hai câu **cùng chiều** có cosine của hai cụm quan hệ `> EDGE_MERGE_THRESHOLD` (0,95) (giống hệt sau chuẩn hóa thì tính là 1) được gộp luôn, không hỏi SLM.
@@ -265,14 +266,23 @@ Mục tiêu là chạy được với **SLM**. WikiSTAR đưa nguyên section c�
    | metadata của cùng một câu khẳng định: thời gian khác giá trị, hoặc SLM nói hai nơi "không cùng nơi" | `TIME_CONFLICT` / `LOCATION_CONFLICT` |
    | câu cũ giữa hai node giữ nguyên, SLM nói "không thể cùng đúng" với câu mới gần nhất | `EVENT_CONFLICT` |
    | node cũ không bị thay, SLM nói bản mới "không còn nêu"; hoặc mất dấu `[^N]`; hoặc thời gian từ mùa thành tháng | `INFO_LOSS` |
-   | không có gì ở trên | `NO_CHANGE` → `PARAPHRASE` |
+   | không có gì ở trên, hoặc bước 6 bác mọi nghi vấn | `NO_CHANGE` → `PARAPHRASE` |
 
    Mặc định section chỉ giữ một nhãn: nhãn được nhiều phát hiện cho nhất, hòa thì lấy nhãn ở hunk sớm nhất (`section_labels`, xem *Mặc định một nhãn mỗi section*). `--multi-label` giữ mọi nhãn.
 
    Câu hỏi có/không gửi cho SLM sau bước trích: "cùng thực thể?" (gióng node, rồi các cặp thay thế code chưa quyết), "hai câu có thể cùng đúng?" và "bản mới còn nêu ý này không?". Mỗi câu hỏi chỉ kèm câu bị sửa của hai bên, không kèm cả section. Câu trả lời không có "yes"/"no" được đếm (`unanswered`) và không ra nhãn.
 
    **Chẩn đoán trích xuất** (không phải nhãn): mỗi section có con số bị sửa trong hunk mà không node nào của bên đó viết ra (SLM không trích fact đó, hoặc viết ngày thiếu năm) được đếm ở dòng `extraction gaps`, chi tiết qua `SectionDiff.unexplained_numbers()`.
-6. **Nhãn của section**: một nhãn (hoặc mọi nhãn với `--multi-label`), rồi chiếu xuống đoạn như WikiSTAR.
+6. **Xác nhận các nghi vấn** (`kgc/confirm.py`, `CONFIRM_PROMPT`; `--confirm`, mặc định bật). Luật của bước 5 bắt được phần lớn lỗi thật nhưng cũng báo nhầm nhiều ở section chỉ viết lại. Vì vậy **mỗi phát hiện có nhãn** (trừ mất chú thích, là luật mặt chữ chắc chắn) được đưa lại cho SLM, **1 câu hỏi cho mỗi phát hiện**, kèm câu cũ bị sửa (câu trong hunk của phát hiện có nhiều từ chung nhất với chi tiết cũ) và phần bản mới của chính hunk đó (dài quá 1200 ký tự thì lấy 4 câu giống nhất). Câu hỏi nêu nghi vấn ("X became Y" hoặc "X is missing"), báo trước rằng nghi vấn hay sai, và yêu cầu chọn một chữ cái:
+   - **A** giống: viết lại, đổi thứ tự, đồng nghĩa, tên ngắn / đầy đủ, số hay ngày viết cách khác, hoặc thêm chi tiết;
+   - **B** mâu thuẫn: bản mới đặt người, nơi, ngày, số khác hoặc hành động ngược lại vào chỗ chi tiết cũ;
+   - **C** mất: bản mới không còn nói chi tiết đó, dưới bất kỳ cách viết nào.
+
+   **Chỉ B giữ lại phát hiện.** A và C bỏ phát hiện. Câu trả lời không đọc được (không có A/B/C) thì giữ, như khi không có bước này. Section không còn phát hiện nào → `PARAPHRASE`. SLM không gán nhãn: loại conflict vẫn do luật ở bước 5 quyết. Câu hỏi dùng `--check-temperature` (0) và `--check-max-tokens` (16); câu trả lời được đọc bằng `parse_choice` (bỏ phần think, lấy chữ cái A/B/C đứng riêng).
+   - *Giới hạn đã biết*: (a) C cũng bỏ phát hiện xóa, nên `INFO_LOSS` gần như chỉ còn đến từ mất chú thích; (b) cách hỏi này được chọn trong khoảng 10 biến thể thử trên 5 bài đầu, nên số liệu trên các bài đó có thể lạc quan: cần chạy lại trên các bài còn lại; (c) số câu hỏi tăng thêm đúng bằng số phát hiện có nhãn.
+
+   `metrics.json` ghi `confirm`: số câu hỏi, số A / B / C / không đọc được, và theo từng luật (`by_rule`, ví dụ `substitution:A`). Mỗi phát hiện trong `predictions.jsonl` có trường `confirm`. `--no-confirm` cho lại đúng pipeline chỉ có luật.
+7. **Nhãn của section**: một nhãn (hoặc mọi nhãn với `--multi-label`), rồi chiếu xuống đoạn như WikiSTAR.
 
 Tri thức về nhãn chỉ gồm ánh xạ của taxonomy. Không có luật riêng cho ngôn ngữ, lĩnh vực hay dataset, và không có ví dụ lấy từ dataset trong prompt.
 
@@ -306,7 +316,8 @@ Tên không có trong `kgc/config.py` sẽ bị báo lỗi, để tránh gõ sai
 Tuỳ chọn: `--edit-scope` (`split`/`joint`/`section`/`hunks`), `--extract` (`facts`/`records`). Siêu tham số (tên trong `kgc/config.py` viết hoa, cờ tương ứng viết thường có gạch ngang):
 - trích xuất: `--max-tokens` (8192; 0 = mặc định của server), `--extract-temperature` (0: cùng văn bản cho cùng fact; `server` = không gửi, dùng mặc định của server), `--chunk-tokens` (1200: chunk MiniRAG, và với trích chung là số token văn bản tối đa của một request), `--chunk-overlap` (100), `--context-sentences` (1, trích chung);
 - gióng node: `--node-ask-threshold` (0,75, cosine của hai tên để hỏi SLM "cùng thực thể?"), `--node-fuzzy-threshold` (0,5, fuzzy score của hai tên chuẩn hóa, cũng phải vượt để hỏi), `--node-ask-top-k` (2, số ứng viên hỏi cho mỗi node cũ);
-- cổng paraphrase: `--paraphrase-gate` / `--no-paraphrase-gate` (bật), `--paraphrase-tau` (0,8, cố định); cổng dùng lại `--node-ask-threshold` và `--node-fuzzy-threshold`;
+- xác nhận: `--confirm` / `--no-confirm` (bật);
+- cổng paraphrase (ablation): `--paraphrase-gate` / `--no-paraphrase-gate` (tắt), `--paraphrase-tau` (0,8, cố định); cổng dùng lại `--node-ask-threshold` và `--node-fuzzy-threshold`;
 - cạnh và câu hỏi: `--edge-merge-threshold` (0,95, gộp luôn), `--edge-ask-threshold` (0,5, câu cũ còn tách và câu mới gần nhất trên ngưỡng này thì hỏi SLM; dưới ngưỡng là không liên quan), `--check-max-tokens` (16, trần của mỗi câu trả lời có/không), `--check-temperature` (0: cùng câu hỏi cho cùng câu trả lời; `server` = không gửi);
 - linker (giống mọi phương pháp): `--linker` (`strict`/`wikistar`), `--title-threshold`, `--content-threshold`, `--lookback`.
 
@@ -339,7 +350,8 @@ So `output tokens per request` và `answers_at_max_tokens` của hai lần chạ
 - mỗi luật (`substitution`, `pairing`, `substitution_untyped`, `relation` (tách vì cosine thấp hoặc khác chiều), `relation_slm` (SLM nói "không"), `removal`, `citation`) cho ra bao nhiêu phát hiện, bao nhiêu nhãn trong đó là nhãn gold của section, và phân bố nhãn;
 - với đoạn contradiction và INFO_LOSS: section có được gửi không, có phát hiện không, có đúng nhãn không;
 - số đoạn PARAPHRASE mà section không có phát hiện nào;
-- cổng paraphrase: số section qua cổng, ROC-AUC / PR-AUC của S và P / R / F1 tại τ.
+- xác nhận: số câu hỏi, số A / B / C / không đọc được;
+- cổng paraphrase (khi bật): số section qua cổng, ROC-AUC / PR-AUC của S và P / R / F1 tại τ.
 
 Kết quả: `predictions.jsonl` (mỗi section: nhãn, hunk, thống kê hai đồ thị, các phát hiện kèm luật), `paragraph_predictions.jsonl`, `metrics.json`.
 
