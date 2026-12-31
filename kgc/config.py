@@ -28,7 +28,7 @@ CHUNK_TOKENS = 1200          # MiniRAG chunk size (tiktoken gpt-4o tokens); spli
 CHUNK_OVERLAP = 100          # MiniRAG chunk overlap (tokens)
 MAX_TOKENS = 8192            # cap on each extraction answer (0 = server default)
 EXTRACT_TEMPERATURE = 0.0    # temperature of each extraction request (greedy: the same text gives the same
-                             # facts); None = not sent, the server's default. The yes/no questions are not changed
+                             # facts); None = not sent, the server's default
 
 # ---- graph diff (kgc/graphdiff.py) ----
 NODE_ASK_THRESHOLD = 0.75    # graph alignment: an original-only and a revised-only node whose names have an
@@ -43,6 +43,8 @@ EDGE_ASK_THRESHOLD = 0.5      # an original statement left apart (in a changed s
                              # one above this cosine: one yes/no SLM question ("can both be true?"), only "no" ->
                              # EVENT_CONFLICT; at or below it: unrelated statements, no question, no label
 CHECK_MAX_TOKENS = 16        # cap on each yes/no answer (0 = server default)
+CHECK_TEMPERATURE = 0.0      # temperature of each yes/no question (greedy: the same question gives the same
+                             # answer); None = not sent, the server's default
 NO_EMBED = False             # True: no embeddings in the graphs (relations equal only after normalization)
 
 # ---- --label llm (ablation: the LLM classifies) ----

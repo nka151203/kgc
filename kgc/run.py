@@ -494,6 +494,8 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
 
     # ---- 4. yes/no questions to the SLM: statements left apart between two kept nodes ----
     check_params = {"max_tokens": args.check_max_tokens} if args.check_max_tokens else {}
+    if args.check_temperature is not None:
+        check_params["temperature"] = args.check_temperature
     n_check_fail = 0
 
     def ask(jobs, label):
@@ -577,7 +579,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
                                                  "chunk_overlap", "node_ask_threshold", "node_fuzzy_threshold",
                                                  "node_ask_top_k", "edge_merge_threshold",
                                                  "edge_ask_threshold",
-                                                 "check_max_tokens", "no_embed", "title_threshold",
+                                                 "check_max_tokens", "check_temperature", "no_embed", "title_threshold",
                                                  "content_threshold", "lookback", "linker")},
     }
     report["llm_usage"] = llm.usage.to_dict()
@@ -587,7 +589,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
 
 
 def temperature(s: str) -> float | None:
-    """--extract-temperature: a number, or 'server' / 'none' (not sent)."""
+    """--extract-temperature / --check-temperature: a number, or 'server' / 'none' (not sent)."""
     return None if s.lower() in ("server", "none") else float(s)
 
 
@@ -662,6 +664,8 @@ def main():
                          "cosine -> one yes/no SLM question; only a 'no' gives EVENT_CONFLICT")
     ap.add_argument("--check-max-tokens", type=int, default=cfg["CHECK_MAX_TOKENS"],
                     help="--label kg: cap on each yes/no answer (0 = server default)")
+    ap.add_argument("--check-temperature", type=temperature, default=cfg["CHECK_TEMPERATURE"],
+                    help="--label kg: temperature of each yes/no question ('server' = not sent, the server's default)")
     ap.add_argument("--max-candidates", type=int, default=cfg["MAX_CANDIDATES"], help="claims sent to the verifier per paragraph")
     ap.add_argument("--top-k", type=int, default=cfg["TOP_K"], help="related KG facts shown per claim")
     ap.add_argument("--sim-threshold", type=float, default=cfg["SIM_THRESHOLD"],

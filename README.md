@@ -290,9 +290,9 @@ python CDC/kgc/run.py --config my_config.py
 Tên không có trong `kgc/config.py` sẽ bị báo lỗi, để tránh gõ sai. `metrics.json` ghi file config (`run.config`) và mọi giá trị đã dùng (`run.params`). Linker (`--linker`) và ba ngưỡng của nó (`--title-threshold`, `--content-threshold`, `--lookback`) **không** nằm trong config: chúng phải giống nhau cho mọi phương pháp để tất cả cùng phân loại một tập cặp section.
 
 Tuỳ chọn: `--edit-scope` (`split`/`joint`/`section`/`hunks`), `--extract` (`facts`/`records`). Siêu tham số (tên trong `kgc/config.py` viết hoa, cờ tương ứng viết thường có gạch ngang):
-- trích xuất: `--max-tokens` (8192; 0 = mặc định của server), `--extract-temperature` (0: cùng văn bản cho cùng fact; `server` = không gửi, dùng mặc định của server; câu hỏi có/không không đổi), `--chunk-tokens` (1200: chunk MiniRAG, và với trích chung là số token văn bản tối đa của một request), `--chunk-overlap` (100), `--context-sentences` (1, trích chung);
+- trích xuất: `--max-tokens` (8192; 0 = mặc định của server), `--extract-temperature` (0: cùng văn bản cho cùng fact; `server` = không gửi, dùng mặc định của server), `--chunk-tokens` (1200: chunk MiniRAG, và với trích chung là số token văn bản tối đa của một request), `--chunk-overlap` (100), `--context-sentences` (1, trích chung);
 - gióng node: `--node-ask-threshold` (0,75, cosine của hai tên để hỏi SLM "cùng thực thể?"), `--node-fuzzy-threshold` (0,5, fuzzy score của hai tên chuẩn hóa, cũng phải vượt để hỏi), `--node-ask-top-k` (2, số ứng viên hỏi cho mỗi node cũ);
-- cạnh và câu hỏi: `--edge-merge-threshold` (0,95, gộp luôn), `--edge-ask-threshold` (0,5, câu cũ còn tách và câu mới gần nhất trên ngưỡng này thì hỏi SLM; dưới ngưỡng là không liên quan), `--check-max-tokens` (16, trần của mỗi câu trả lời có/không);
+- cạnh và câu hỏi: `--edge-merge-threshold` (0,95, gộp luôn), `--edge-ask-threshold` (0,5, câu cũ còn tách và câu mới gần nhất trên ngưỡng này thì hỏi SLM; dưới ngưỡng là không liên quan), `--check-max-tokens` (16, trần của mỗi câu trả lời có/không), `--check-temperature` (0: cùng câu hỏi cho cùng câu trả lời; `server` = không gửi);
 - linker (giống mọi phương pháp): `--linker` (`strict`/`wikistar`), `--title-threshold`, `--content-threshold`, `--lookback`.
 
 Chỉ dùng cho `--label llm`: `--context`, `--alias-threshold`, `--top-k`, `--max-candidates`, `--sim-threshold`.
