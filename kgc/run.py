@@ -98,6 +98,8 @@ from kgc.extract import build_extract_prompt, parse_facts  # noqa: E402
 from kgc.prompts import PAIR_EXTRACT_PROMPT, VALUE_RULES, type_definitions  # noqa: E402
 from kgc.verify import build_verify_prompt, parse_verdicts  # noqa: E402
 
+CITATION = re.compile(r"\[\^\d+\]")       # a citation marker of the section text
+
 
 class CachedEmbedder:
     """Embedder with an in-memory cache (unchanged text recurs across versions)."""
@@ -466,8 +468,8 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
             n_salvaged += salvaged and bool(ents)
             n_capped += bool(args.max_tokens and res[1] and (res[1].get("completion_tokens") or 0) >= args.max_tokens)
 
-    # ---- 3. two small graphs per edit: a node is its normalized name; substitutions ----
-    diffs = {}
+    # ---- 3. two small graphs per edit: a node is its normalized name; citation markers as nodes ----
+    graphs_of, diffs, fdiffs = {}, {}, {}
     for u in with_hunks:
         graphs = []
         for i, side in enumerate(("old", "new")):
@@ -485,23 +487,31 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
                     for j, p in enumerate(ps):
                         g.add(*prompts[p], section=title, origin=origins[j] if origins else every)
             graphs.append(g)
-        diffs[u["key"]] = SectionDiff(*graphs, u["old_section"], u["section"], u["hunks"], u["new"], kg_embed,
-                                      edge_merge_threshold=args.edge_merge_threshold,
-                                      edge_ask_threshold=args.edge_ask_threshold,
-                                      node_ask_threshold=args.node_ask_threshold,
-                                      node_ask_top_k=args.node_ask_top_k,
-                                      node_fuzzy_threshold=args.node_fuzzy_threshold)
+        # citation nodes: the original's from its changed sentences, the revision's from its whole section
+        for i, h in enumerate(u["hunks"]):
+            for m in CITATION.findall(h["old"]):
+                graphs[0].citations.setdefault(m, set()).add(i)
+        graphs[1].citations = {m: set() for m in CITATION.findall(u["new"] or "")}
+        graphs_of[u["key"]] = tuple(graphs)
+        if args.decide == "rules":
+            diffs[u["key"]] = SectionDiff(*graphs, u["old_section"], u["section"], u["hunks"], u["new"], kg_embed,
+                                          edge_merge_threshold=args.edge_merge_threshold,
+                                          edge_ask_threshold=args.edge_ask_threshold,
+                                          node_ask_threshold=args.node_ask_threshold,
+                                          node_ask_top_k=args.node_ask_top_k,
+                                          node_fuzzy_threshold=args.node_fuzzy_threshold)
 
-    # ---- 4. yes/no questions to the SLM: statements left apart between two kept nodes ----
+    # ---- 4. questions to the SLM ----
     check_params = {"max_tokens": args.check_max_tokens} if args.check_max_tokens else {}
     if args.check_temperature is not None:
         check_params["temperature"] = args.check_temperature
     n_check_fail = 0
 
-    def ask(jobs, label, parse=parse_yes_no):
+    def ask(jobs, label, parse=parse_yes_no, max_tokens=None):
         nonlocal n_check_fail
         flat = [(k, i, p) for k, ps in jobs.items() for i, p in enumerate(ps)]
-        res = run_pool(lambda job: llm.complete(job[2], **check_params), flat, args.workers, label) if flat else []
+        cp = {**check_params, **({"max_tokens": max_tokens} if max_tokens and args.check_max_tokens else {})}
+        res = run_pool(lambda job: llm.complete(job[2], **cp), flat, args.workers, label) if flat else []
         answers = {k: [None] * len(ps) for k, ps in jobs.items()}
         for (k, i, _), r in zip(flat, res):
             if isinstance(r, Exception):
@@ -512,63 +522,88 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
 
     titles_of = {u["key"]: titles[u["key"][0]] for u in with_hunks}
 
-    # ---- 4a. paraphrase gate (kgc/paraphrase.py: the two graphs only, no SLM): a PARAPHRASE section skips the rules ----
+    # ---- 4a. paraphrase gate (ablation; kgc/paraphrase.py: the two graphs only, no SLM) ----
     gate = {}
     if args.paraphrase_gate:
         from kgc.paraphrase import ParaphraseCheck
-        gate = {k: ParaphraseCheck(*sd._raw, kg_embed, tau=args.paraphrase_tau, cos_threshold=args.node_ask_threshold,
+        gate = {k: ParaphraseCheck(*gs, kg_embed, tau=args.paraphrase_tau, cos_threshold=args.node_ask_threshold,
                                    fuzzy_threshold=args.node_fuzzy_threshold)
-                for k, sd in diffs.items()}
-    ruled = {k: sd for k, sd in diffs.items() if k not in gate or not gate[k].is_paraphrase}
+                for k, gs in graphs_of.items()}
+    decided = [k for k in graphs_of if k not in gate or not gate[k].is_paraphrase]
+    found, confirm_counts = {}, Counter()
 
-    # graph alignment first: original-only / revised-only nodes with close names -> "same entity?"
-    node_answers = ask({k: sd.node_prompts(titles_of[k]) for k, sd in ruled.items()}, "same-entity")
-    for k, sd in ruled.items():
-        sd.set_node_answers(node_answers[k])
-    # then, in one round: substitutions code could not decide ("same entity?" /
-    # "same place?"), statements left apart between two kept nodes ("can both be
-    # true?"), the locations of the same statement ("same place?") and original
-    # nodes the revision may no longer state ("still stated?"). Order matters:
-    # qualifiers need the statement groups of edge_prompts, removal skips the
-    # qualifiers already compared.
-    jobs, cuts = {}, {}
-    for k, sd in ruled.items():
-        v, e = sd.verify_prompts(titles_of[k]), sd.edge_prompts(titles_of[k])
-        q, r = sd.qualifier_prompts(titles_of[k]), sd.removal_prompts(titles_of[k])
-        cuts[k] = (len(v), len(v) + len(e), len(v) + len(e) + len(q))
-        jobs[k] = v + e + q + r
-    answers = ask(jobs, "same-entity / same-relation / same-place / still-stated")
-    for k, sd in ruled.items():
-        a, b, c = cuts[k]
-        sd.set_verify_answers(answers[k][:a])
-        sd.set_edge_answers(answers[k][a:b])
-        sd.set_qualifier_answers(answers[k][b:c])
-        sd.set_removal_answers(answers[k][c:])
-
-    # ---- 4b. confirmation (kgc/confirm.py): each finding of the rules -> A / B / C, only B is kept ----
-    found = {k: sd.findings() for k, sd in ruled.items()}
-    confirm_counts = Counter()
-    if args.confirm:
-        from kgc.confirm import confirm_prompt, needs_confirm, parse_choice
+    if args.decide == "facts":
+        # ---- 4b. fact pairs of the two graphs (kgc/factdiff.py): no sentence is shown to the SLM ----
+        from kgc.factdiff import FactDiff, parse_items, parse_letter
         hunks_of = {u["key"]: u["hunks"] for u in with_hunks}
-        todo = {k: [f for f in fs if needs_confirm(f)] for k, fs in found.items()}
-        choices = ask({k: [confirm_prompt(f, hunks_of[k]) for f in fs] for k, fs in todo.items()}, "confirm",
-                      parse=parse_choice)
-        for k, fs in todo.items():
-            for f, c in zip(fs, choices[k]):
-                f["confirm"] = c
-                confirm_counts[c or "unanswered"] += 1
-                confirm_counts[f"{f['rule']}:{c or 'unanswered'}"] += 1
-            # B (contradicted) is kept; no readable answer is kept too (not taken as A)
-            found[k] = [f for f in found[k] if not needs_confirm(f) or f["confirm"] in ("B", None)]
+        fdiffs = {k: FactDiff(*graphs_of[k], kg_embed, hunks=hunks_of[k], min_cos=args.fact_pair_min_cos,
+                              top_k=args.fact_top_k, replaced_cos=args.fact_replaced_cos,
+                              direct_cos=args.fact_direct_cos, context=args.fact_context, batch=args.fact_batch)
+                  for k in decided}
+        batch_tokens = 8 * args.fact_batch + 16          # one short line per item
+
+        def stage(prompts_of, set_answers, label, parse, max_tokens=None):
+            for retry in (False, True):                  # an unreadable answer is asked once more
+                ans = ask({k: prompts_of(fd, retry) for k, fd in fdiffs.items()}, label + (" (retry)" if retry else ""),
+                          parse=parse, max_tokens=max_tokens)
+                for k, fd in fdiffs.items():
+                    set_answers(fd, ans[k])
+        stage(lambda fd, r: fd.filter_prompts(r), lambda fd, a: fd.set_filter_answers(a), "fact filter",
+              parse_items, batch_tokens)
+        stage(lambda fd, r: fd.confirm_prompts(r), lambda fd, a: fd.set_confirm_answers(a), "fact confirm",
+              parse_letter)
+        stage(lambda fd, r: fd.kind_prompts(r), lambda fd, a: fd.set_kind_answers(a), "fact kind",
+              lambda t: parse_letter(t, "ABCDE"))
+        found = {k: fd.findings() for k, fd in fdiffs.items()}
+    else:
+        ruled = {k: diffs[k] for k in decided}
+        # graph alignment first: original-only / revised-only nodes with close names -> "same entity?"
+        node_answers = ask({k: sd.node_prompts(titles_of[k]) for k, sd in ruled.items()}, "same-entity")
+        for k, sd in ruled.items():
+            sd.set_node_answers(node_answers[k])
+        # then, in one round: substitutions code could not decide ("same entity?" /
+        # "same place?"), statements left apart between two kept nodes ("can both be
+        # true?"), the locations of the same statement ("same place?") and original
+        # nodes the revision may no longer state ("still stated?"). Order matters:
+        # qualifiers need the statement groups of edge_prompts, removal skips the
+        # qualifiers already compared.
+        jobs, cuts = {}, {}
+        for k, sd in ruled.items():
+            v, e = sd.verify_prompts(titles_of[k]), sd.edge_prompts(titles_of[k])
+            q, r = sd.qualifier_prompts(titles_of[k]), sd.removal_prompts(titles_of[k])
+            cuts[k] = (len(v), len(v) + len(e), len(v) + len(e) + len(q))
+            jobs[k] = v + e + q + r
+        answers = ask(jobs, "same-entity / same-relation / same-place / still-stated")
+        for k, sd in ruled.items():
+            a, b, c = cuts[k]
+            sd.set_verify_answers(answers[k][:a])
+            sd.set_edge_answers(answers[k][a:b])
+            sd.set_qualifier_answers(answers[k][b:c])
+            sd.set_removal_answers(answers[k][c:])
+
+        # ---- 4c. confirmation (kgc/confirm.py): each finding of the rules -> A / B / C, only B is kept ----
+        found = {k: sd.findings() for k, sd in ruled.items()}
+        if args.confirm:
+            from kgc.confirm import confirm_prompt, needs_confirm, parse_choice
+            hunks_of = {u["key"]: u["hunks"] for u in with_hunks}
+            todo = {k: [f for f in fs if needs_confirm(f)] for k, fs in found.items()}
+            choices = ask({k: [confirm_prompt(f, hunks_of[k]) for f in fs] for k, fs in todo.items()}, "confirm",
+                          parse=parse_choice)
+            for k, fs in todo.items():
+                for f, c in zip(fs, choices[k]):
+                    f["confirm"] = c
+                    confirm_counts[c or "unanswered"] += 1
+                    confirm_counts[f"{f['rule']}:{c or 'unanswered'}"] += 1
+                # B (contradicted) is kept; no readable answer is kept too (not taken as A)
+                found[k] = [f for f in found[k] if not needs_confirm(f) or f["confirm"] in ("B", None)]
 
     # ---- 5. labels ----
     pred_by_section, records = {}, []
     with (run_dir / "predictions.jsonl").open("w", encoding="utf-8") as f:
         for u in units:
             d, v, sec = u["key"]
-            sd, pc = diffs.get(u["key"]), gate.get(u["key"])
-            findings = found[u["key"]] if u["key"] in found else (sd.findings() if sd else [])
+            sd, pc = diffs.get(u["key"]) or fdiffs.get(u["key"]), gate.get(u["key"])
+            findings = found.get(u["key"], [])
             if pc is not None:
                 if pc.is_paraphrase:
                     findings = []                          # the gate decided: no rule was asked
@@ -595,7 +630,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
                     for a in annotations}
     report["diagnostics"] = graph_diagnostics(gold, records, para_section, para_preds)
     graph_totals = Counter()
-    for sd in diffs.values():
+    for sd in [*diffs.values(), *fdiffs.values()]:
         graph_totals.update(sd.stats())
     for pc in gate.values():
         graph_totals.update(pc.stats())
@@ -604,7 +639,8 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     report["run"] = {
         "llm_model": os.environ.get("LLM_MODEL_NAME"),
         "embedding_model": os.environ.get("EMBEDDING_MODEL_NAME") if embedder else None,
-        "versions": args.versions, "docs": len(doc_keys), "label": "kg", "extract": args.extract,
+        "versions": args.versions, "docs": len(doc_keys), "label": "kg", "decide": args.decide,
+        "extract": args.extract,
         "single_label": args.single_label,
         "changed_sections": len(units), "match_types": match_types,
         "edit_requests": len(prompts), "empty_extractions": n_empty, "request_failures": n_request_fail,
@@ -612,12 +648,15 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         "graph": dict(graph_totals),
         "confirm": {"asked": sum(v for k, v in confirm_counts.items() if ":" not in k),
                     **{k: v for k, v in sorted(confirm_counts.items()) if ":" not in k},
-                    "by_rule": {k: v for k, v in sorted(confirm_counts.items()) if ":" in k}} if args.confirm else None,
+                    "by_rule": {k: v for k, v in sorted(confirm_counts.items()) if ":" in k}}
+                   if args.confirm and args.decide == "rules" else None,
         "config": args.config_file,
         "params": {k: getattr(args, k) for k in ("extract", "max_tokens", "extract_temperature", "edit_scope",
                                                  "context_sentences", "chunk_tokens",
                                                  "chunk_overlap", "node_ask_threshold", "node_fuzzy_threshold",
                                                  "node_ask_top_k", "edge_merge_threshold",
+                                                 "decide", "fact_pair_min_cos", "fact_top_k", "fact_replaced_cos",
+                                                 "fact_direct_cos", "fact_batch", "fact_context",
                                                  "confirm", "paraphrase_gate", "paraphrase_tau",
                                                  "edge_ask_threshold",
                                                  "check_max_tokens", "check_temperature", "no_embed", "title_threshold",
@@ -741,6 +780,22 @@ def main():
                     help="--label kg: decide PARAPHRASE first, on the two graphs only, without the SLM "
                          "(kgc/paraphrase.py: share of original typed nodes still in the revised graph); only the other "
                          "sections go to the conflict rules (--no-paraphrase-gate: the rules alone)")
+    ap.add_argument("--decide", choices=["facts", "rules"], default=cfg["DECIDE"],
+                    help="--label kg: facts = fact pairs of the two graphs only, no sentence (kgc/factdiff.py); "
+                         "rules = graph rules + yes/no questions + --confirm (kgc/graphdiff.py, ablation)")
+    ap.add_argument("--fact-pair-min-cos", type=float, default=cfg["FACT_PAIR_MIN_COS"],
+                    help="--decide facts: a revised fact is a candidate at or above this cosine")
+    ap.add_argument("--fact-top-k", type=int, default=cfg["FACT_TOP_K"],
+                    help="--decide facts: candidates per original fact")
+    ap.add_argument("--fact-replaced-cos", type=float, default=cfg["FACT_REPLACED_COS"],
+                    help="--decide facts: a slot whose names have a cosine below this is replaced")
+    ap.add_argument("--fact-direct-cos", type=float, default=cfg["FACT_DIRECT_COS"],
+                    help="--decide facts: a pair above this cosine with one contradicting value is confirmed "
+                         "without a B of the filter")
+    ap.add_argument("--fact-batch", type=int, default=cfg["FACT_BATCH"],
+                    help="--decide facts: pairs per filter question")
+    ap.add_argument("--fact-context", type=int, default=cfg["FACT_CONTEXT"],
+                    help="--decide facts: other nearby revised facts in the confirmation question")
     ap.add_argument("--confirm", action=argparse.BooleanOptionalAction, default=cfg["CONFIRM"],
                     help="--label kg: every finding of the graph rules (but a lost citation) -> one SLM question "
                          "with its sentences, A same / B contradicted / C lost; only B is kept (--no-confirm: the "

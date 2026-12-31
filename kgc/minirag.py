@@ -160,6 +160,7 @@ class EntityGraph:
         self.secs: dict[str, set] = defaultdict(set)        # entity node -> section nodes
         self.origins: dict[str, set] = {}                   # entity node -> hunks it was extracted from
         self.edges: dict[tuple, dict] = {}
+        self.citations: dict[str, set] = {}                 # citation node "[^N]" -> hunks it is in (kgc/run.py)
 
     @staticmethod
     def key(ent: dict) -> str:
@@ -248,6 +249,7 @@ class EntityGraph:
             for (src, rel), qs in e.get("quals", {}).items():
                 m["quals"].setdefault((mapping.get(src, src), rel), set()).update(
                     tuple(mapping.get(x, x) if x else None for x in q) for q in qs)
+        g.citations = {m: set(hs) for m, hs in self.citations.items()}
         return g
 
     def node_type(self, node: str | None) -> str | None:

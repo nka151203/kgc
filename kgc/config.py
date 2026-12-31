@@ -30,7 +30,21 @@ MAX_TOKENS = 8192            # cap on each extraction answer (0 = server default
 EXTRACT_TEMPERATURE = 0.0    # temperature of each extraction request (greedy: the same text gives the same
                              # facts); None = not sent, the server's default
 
-# ---- paraphrase gate (kgc/paraphrase.py), before the conflict rules ----
+# ---- deciding the labels from the two graphs ----
+DECIDE = "facts"             # "facts": fact pairs of the two graphs only, no sentence (kgc/factdiff.py);
+                             # "rules": the graph rules with yes/no questions and CONFIRM (kgc/graphdiff.py, ablation)
+FACT_PAIR_MIN_COS = 0.6      # facts: a revised fact is a candidate of an original fact at or above this cosine
+FACT_TOP_K = 3               # facts: candidates per original fact (closest first; the closest is compared slot by slot)
+FACT_REPLACED_COS = 0.8      # facts: a different slot (not the relation) is REPLACED when its values contradict
+                             # or its two names have a cosine below this
+FACT_DIRECT_COS = 0.85       # facts: a pair above this cosine with one replaced slot whose values contradict is
+                             # confirmed even without a B of the filter
+FACT_BATCH = 8               # facts: pairs of one section per filter question
+FACT_CONTEXT = 6             # facts: other nearby revised facts shown in the confirmation question
+CHECK_RETRY_NOTE = "\n\nReply with the letter only."        # appended when an answer had no readable letter
+CHECK_RETRY_NOTE_BATCH = "\n\nReply with one line per item: the item number, a space and the letter."
+
+# ---- --decide rules (ablation): confirmation and paraphrase gate ----
 CONFIRM = True               # after the graph rules: every finding with a label (not a lost citation) is shown to
                              # the SLM with its sentences, one multiple-choice question (A same / B contradicted /
                              # C lost); only B keeps it (kgc/confirm.py). No finding left -> PARAPHRASE

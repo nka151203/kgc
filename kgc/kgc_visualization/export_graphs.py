@@ -41,9 +41,9 @@ def run_flags(run: dict) -> list[str]:
     if not run.get("single_label", True):
         flags.append("--multi-label")
     # settings added later, at the value that reproduces runs made before them:
-    # no temperature sent, no fuzzy gate on graph alignment, no paraphrase gate, no confirmation
+    # no temperature sent, no fuzzy gate on graph alignment, no paraphrase gate, no confirmation, graph rules
     params = {"extract_temperature": None, "check_temperature": None, "node_fuzzy_threshold": -1.0,
-              "paraphrase_gate": False, "confirm": False, **run["params"]}
+              "paraphrase_gate": False, "confirm": False, "decide": "rules", **run["params"]}
     for k, v in params.items():
         flag = "--" + k.replace("_", "-")
         if k in ("paraphrase_gate", "confirm"):      # either may be on by default: say both ways
@@ -174,6 +174,14 @@ def export(run_dir: Path) -> Path:
         pairs[id(self.hunks)] = graph_pair(self, out)
         return out
     GD.SectionDiff.findings = dump
+    import kgc.factdiff as FD
+    fact_findings = FD.FactDiff.findings
+
+    def dump_facts(self):
+        out = fact_findings(self)
+        pairs[id(self.hunks)] = graph_pair(self, out)
+        return out
+    FD.FactDiff.findings = dump_facts
 
     with tempfile.TemporaryDirectory(prefix="kgc-viewer-") as tmp:
         out = Path(tmp) / run_dir.parent.name
