@@ -73,7 +73,7 @@ python CDC/common/length_analysis.py wikistar=CDC/result/wikistar/<model> kgc=CD
 ## KGC tóm tắt
 
 1. **Ghép section** và **diff câu** (dùng chung với các baseline). Không còn hunk → `NO_CHANGE` (đoạn đổi chữ thì tính `PARAPHRASE`).
-2. **Trích fact**: SLM chỉ đọc câu bị sửa của **một bên** (+1 câu ngữ cảnh), temperature 0. Mỗi fact có 7 trường `subject | subject_type | relation | object | object_type | time | location`; relation viết bằng tiếng Anh, subject/object là thực thể; trường không có thì `X`. Ngày theo dạng `YYYY-MM-DD-hh:mm MÙA BUỔI MỨC`, số lượng theo dạng `SỐ|ĐƠN VỊ`.
+2. **Trích fact**: SLM chỉ đọc câu bị sửa của **một bên** (+1 câu ngữ cảnh), temperature 0. Mỗi fact có 7 trường `subject | subject_type | relation | object | object_type | time | location`; relation viết bằng tiếng Anh, subject/object là thực thể; trường không có thì `X`. Ngày theo dạng `YYYY-MM-DD-hh:mm MÙA BUỔI MỨC`, số lượng theo dạng `SỐ|ĐƠN VỊ`. Năm mà đoạn văn không ghi cùng câu với ngày đó thì code đổi thành `X` (chặn SLM tự đoán năm). Ví dụ trong prompt dùng chủ đề ngoài dữ liệu.
 3. **Hai đồ thị nhỏ** (cũ / mới): node theo tên chuẩn hóa, `time` và `location` là metadata của cạnh, dấu chú thích `[^N]` là node chú thích. Từ đây không bước nào đọc văn bản.
 4. **Ghép cặp fact** (`--decide facts`, mặc định): bỏ fact trùng hệt; mỗi fact cũ lấy 3 fact mới gần nhất (cosine ≥ 0,6), so từng ô với fact gần nhất. Ô có giá trị trái nhau hoặc tên xa nhau (cosine < 0,8) là **bị thay**.
 5. **SLM, chỉ thấy fact**: lọc theo lô 8 cặp (A giống / B mâu thuẫn / C chuyện khác) → xác nhận từng cặp B → chỉ giữ cặp B có tối đa 1 ô bị thay → hỏi loại phần tử bị thay (người / nơi / ngày / số / hành động) để ra nhãn. Chú thích mất → `INFO_LOSS`.

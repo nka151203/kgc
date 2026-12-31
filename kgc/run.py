@@ -357,7 +357,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     else:
         from kgc.minirag import build_prompt, parse_records
 
-        def parse_response(text):
+        def parse_response(text, source=None):
             return (*parse_records(text), False)
 
     embedder = CachedEmbedder(Embedder()) if embedding_configured() else None
@@ -372,11 +372,16 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     match_types = dict(Counter(u["match_type"] for u in units))
 
     # ---- 2. extraction requests: the changed text on each side of each edit, MiniRAG chunking ----
-    def chunk_prompts(d, section, text):
-        return [build_prompt(titles[d], section, c["content"])
-                for c in chunking_by_token_size(text, args.chunk_overlap, args.chunk_tokens)]
-
     prompts: dict[str, object] = {}
+    sources: dict[str, object] = {}       # prompt -> the passage(s) it shows: years they do not state are dropped
+
+    def chunk_prompts(d, section, text):
+        out = []
+        for c in chunking_by_token_size(text, args.chunk_overlap, args.chunk_tokens):
+            p = build_prompt(titles[d], section, c["content"])
+            sources[p] = c["content"]
+            out.append(p)
+        return out
 
     for u in with_hunks if joint else []:
         # one call per group of changes: ORIGINAL and REVISED changed sentences together
@@ -385,6 +390,8 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
                                  args.chunk_overlap)
         u["joint_prompts"] = [J.build_prompt(titles[d], u["section"], g) for g in groups]
         u["joint_origins"] = [J.group_origin(g) for g in groups]
+        for p, g in zip(u["joint_prompts"], groups):
+            sources[p] = J.joint_sources(g)
         for p in u["joint_prompts"]:
             prompts.setdefault(p, None)
     for u in [] if joint else with_hunks:
@@ -397,6 +404,9 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
             sec = u["old_section"] if side == "old" else u["section"]
             if args.edit_scope == "split":
                 built = [(J.build_side_prompt(titles[d], sec, g, side), J.group_origin(g, side)) for g in groups]
+                for (p, _), g in zip(built, groups):
+                    if p:
+                        sources[p] = J.side_source(g, side)
                 ps = [p for p, _ in built if p]
                 u[f"{side}_parts"] = [(sec, ps)] if ps else []
                 u[f"{side}_origins"] = [o for p, o in built if p]
@@ -451,18 +461,20 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         params["temperature"] = args.extract_temperature
     raw = run_pool(lambda prompt: llm.complete(prompt, **params), keys, args.workers, "extract")
     n_request_fail = n_empty = n_salvaged = n_capped = 0
+    from kgc.facts import YEAR_STATS
+    YEAR_STATS.clear()
     for k, res in zip(keys, raw):
         if isinstance(res, Exception):
             n_request_fail += 1
             prompts[k] = ([], [], [], []) if joint else ([], [])
         else:
             if joint:
-                *parsed, salvaged = J.parse_response(res[0])
+                *parsed, salvaged = J.parse_response(res[0], sources.get(k))
                 prompts[k] = tuple(parsed)
                 ents = parsed[0] + parsed[2]
                 n_empty += not any(parsed)
             else:
-                ents, rels, salvaged = parse_response(res[0])
+                ents, rels, salvaged = parse_response(res[0], sources.get(k))
                 prompts[k] = (ents, rels)
                 n_empty += not (ents or rels)
             n_salvaged += salvaged and bool(ents)
@@ -645,6 +657,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         "changed_sections": len(units), "match_types": match_types,
         "edit_requests": len(prompts), "empty_extractions": n_empty, "request_failures": n_request_fail,
         "answers_at_max_tokens": n_capped, "salvaged_answers": n_salvaged, "check_failures": n_check_fail,
+        "years": dict(YEAR_STATS),
         "graph": dict(graph_totals),
         "confirm": {"asked": sum(v for k, v in confirm_counts.items() if ":" not in k),
                     **{k: v for k, v in sorted(confirm_counts.items()) if ":" not in k},

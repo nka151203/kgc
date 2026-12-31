@@ -25,10 +25,11 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 
 from common.llm_json import parse_json_object
 from .prompts import FORM_RULES, EXTRACT_PROMPT, FACT_TYPES, type_definitions
-from .values import canonical_date, entity_value, quantity_form
+from .values import canonical_date, entity_value, ground_years, quantity_form
 
 UNIT_KIND = "part of a section (text, and tables in markdown)"
 
@@ -59,7 +60,25 @@ def _entity(v) -> str | None:
     return None if s is None or s.lower() in _PLACEHOLDERS else s
 
 
-def _fact(f) -> dict | None:
+# years the passage does not state, set to X (kgc/values.py ground_years); read by kgc/run.py
+YEAR_STATS = Counter()
+
+
+def _ground(date: str | None, source: str | None) -> str | None:
+    if source is None or date is None:
+        return date
+    out, n = ground_years(date, source)
+    YEAR_STATS["dates"] += 1
+    YEAR_STATS["years_dropped"] += n
+    YEAR_STATS["dates_with_year_dropped"] += bool(n)
+    YEAR_STATS["dates_emptied"] += out is None
+    return out
+
+
+def _fact(f, source: str | None = None) -> dict | None:
+    """One fact of the LM. ``source``: the passage the request saw (changed and
+    context sentences); a year of a date it does not state becomes X, and a fact
+    whose subject or object was only an invented year is dropped."""
     if not isinstance(f, dict):
         return None
     subj, obj = _entity(f.get("subject")), _entity(f.get("object"))
@@ -69,6 +88,12 @@ def _fact(f) -> dict | None:
         t = str(f.get(key) or "OTHER").strip().upper()
         return t if t in FACT_TYPES else "OTHER"
     subj, obj = canonical_date(subj) or subj, canonical_date(obj) or obj   # one spelling per date: one node
+    if canonical_date(subj):
+        subj = _ground(subj, source)
+    if canonical_date(obj):
+        obj = _ground(obj, source)
+    if not subj or not obj:
+        return None
     st, ot = typ("subject_type"), typ("object_type")
     # one spelling per quantity written in the fixed form NUMBER|UNIT ("1.200| Quân" -> "1200|quân");
     # the value keeps the other reading of an ambiguous number, the name does not
@@ -77,6 +102,8 @@ def _fact(f) -> dict | None:
     obj = (quantity_form(obj, alt=False) or obj) if ot == "QUANTITY" else obj
     time, loc = _qualifier(f.get("time")), _qualifier(f.get("location"))
     time = canonical_date(time) or time
+    if canonical_date(time):
+        time = _ground(time, source)
     return {"subject": subj, "subject_type": st, "relation": _null(f.get("relation")) or "", "object": obj,
             "object_type": ot, "time": time, "location": loc,
             # found by code, not written by the LM: a date in the fixed form, the number of a quantity
@@ -119,9 +146,10 @@ def _salvage(text: str) -> list:
     return out
 
 
-def parse_facts(response: str) -> tuple[list[dict], bool]:
+def parse_facts(response: str, source: str | None = None) -> tuple[list[dict], bool]:
     """(facts, salvaged): salvaged is True when the JSON did not parse whole and
-    the complete facts were recovered one by one."""
+    the complete facts were recovered one by one. ``source``: the passage the
+    request saw (years it does not state are dropped)."""
     text = re.sub(r"<think>.*?</think>", "", response or "", flags=re.DOTALL)
     obj = parse_json_object(text)
     if isinstance(obj, dict) and isinstance(obj.get("facts"), list):
@@ -129,7 +157,7 @@ def parse_facts(response: str) -> tuple[list[dict], bool]:
     else:
         raw, salvaged = _salvage(text), True
     seen, facts = set(), []
-    for f in map(_fact, raw):
+    for f in (_fact(x, source) for x in raw):
         if f is None:
             continue
         k = (f["subject"], f["relation"], f["object"], f["time"], f["location"])
@@ -156,6 +184,6 @@ def facts_to_records(facts: list[dict]) -> tuple[list[dict], list[dict]]:
     return ents, rels
 
 
-def parse_response(response: str) -> tuple[list[dict], list[dict], bool]:
-    facts, salvaged = parse_facts(response)
+def parse_response(response: str, source: str | None = None) -> tuple[list[dict], list[dict], bool]:
+    facts, salvaged = parse_facts(response, source)
     return (*facts_to_records(facts), salvaged)

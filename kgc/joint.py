@@ -131,9 +131,21 @@ def group_origin(group: list[dict], side: str | None = None) -> frozenset:
     return frozenset(c["index"] for c in group if c.get("index") is not None and (side is None or c[side]))
 
 
-def _facts(raw) -> list[dict]:
+def side_source(group: list[dict], side: str) -> str:
+    """The passage a split request of ``side`` sees: its changed sentences with their context sentences."""
+    before, after = ("before_old", "after_old") if side == "old" else ("before", "after")
+    return "\n".join(" ".join(x for x in (c[before], c[side], c[after]) if x) for c in group if c[side])
+
+
+def joint_sources(group: list[dict]) -> tuple[str, str]:
+    """The passages a joint request shows, per side (its context sentences are the revised text's)."""
+    return tuple("\n".join(" ".join(x for x in (c["before"], c[side], c["after"]) if x) for c in group if c[side])
+                 for side in ("old", "new"))
+
+
+def _facts(raw, source: str | None = None) -> list[dict]:
     seen, out = set(), []
-    for f in map(_fact, raw if isinstance(raw, list) else []):
+    for f in (_fact(x, source) for x in (raw if isinstance(raw, list) else [])):
         if f is None:
             continue
         k = (f["subject"], f["relation"], f["object"], f["time"], f["location"])
@@ -143,18 +155,20 @@ def _facts(raw) -> list[dict]:
     return out
 
 
-def parse_facts(response: str) -> tuple[list[dict], list[dict], bool]:
+def parse_facts(response: str, sources: tuple | None = None) -> tuple[list[dict], list[dict], bool]:
     """(old facts, new facts, salvaged). A cut-off answer: the complete facts
-    before the "new" key are old, the ones after it are new."""
+    before the "new" key are old, the ones after it are new. ``sources``: the
+    old and new passages of the request (years they do not state are dropped)."""
+    so, sn = sources or (None, None)
     text = re.sub(r"<think>.*?</think>", "", response or "", flags=re.DOTALL)
     obj = parse_json_object(text)
     if isinstance(obj, dict) and ("old" in obj or "new" in obj):
-        return _facts(obj.get("old")), _facts(obj.get("new")), False
+        return _facts(obj.get("old"), so), _facts(obj.get("new"), sn), False
     m = re.search(r'"new"\s*:', text)
     head, tail = (text[:m.start()], text[m.end():]) if m else (text, "")
-    return _facts(_salvage(head)), _facts(_salvage(tail)), True
+    return _facts(_salvage(head), so), _facts(_salvage(tail), sn), True
 
 
-def parse_response(response: str):
-    old, new, salvaged = parse_facts(response)
+def parse_response(response: str, sources: tuple | None = None):
+    old, new, salvaged = parse_facts(response, sources)
     return (*facts_to_records(old), *facts_to_records(new), salvaged)

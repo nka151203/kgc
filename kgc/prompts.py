@@ -9,10 +9,11 @@ DATE_RULE = """- A date (as subject, object or time) is written in the fixed for
   the day from the hour, no year or date from elsewhere).
   SEASON: SPRING, SUMMER, AUTUMN, WINTER, DRY, RAINY, or two adjacent ones in time order ("đông xuân" -> WINTER-SPRING).
   PART: MORNING, NOON, AFTERNOON, EVENING, NIGHT. MOD: EARLY, MID, LATE (đầu, giữa, cuối; thượng, trung, hạ tuần).
-  A period: START/END. A short year in full ("1946–47" -> 1947).
-  Examples: "1907-X-X-X:X X X X" (1907), "1907-12-12-17:20 X X X" (17:20, 12/12/1907), "1972-12-18-X:X X NIGHT X"
-  (the night of 18/12/1972), "1967-X-X-X:X X X LATE" (late 1967), "1967-X-X-X:X WINTER X X/1968-X-X-X:X SPRING X X"
-  (winter-spring 1967-1968)."""
+  A period: START/END. A short year in full ("1530–31" -> 1531). A date written without its year keeps X as
+  its year ("ngày 9 tháng 11" -> "X-11-09-X:X X X X"), even when the year seems obvious.
+  Examples: "1513-X-X-X:X X X X" (1513), "1513-12-12-17:20 X X X" (17:20, 12/12/1513), "1492-08-03-X:X X NIGHT X"
+  (the night of 3/8/1492), "1815-X-X-X:X X X LATE" (late 1815), "1519-X-X-X:X WINTER X X/1520-X-X-X:X SPRING X X"
+  (winter-spring 1519-1520)."""
 
 # --label kg: a quantity in a fixed form too, NUMBER|UNIT, so that one number written
 # with other separators ("1.200" / "1,200" / "1200") is one value and its unit is
@@ -21,16 +22,17 @@ QUANTITY_RULE = """
 - A QUANTITY is written NUMBER|UNIT; UNIT = its other words (what is counted or measured, "about"...), in the
   text's language. A range: LOW/HIGH|UNIT.
   Counted one by one, never a fraction (people, soldiers, weapons, vehicles, ships, aircraft): NUMBER in plain
-  digits, no "." or ",", number words turned into digits: "1.200 quân" -> "1200|quân", "hai vạn quân" ->
-  "20000|quân", "khoảng 1.200 quân" -> "1200|khoảng quân".
+  digits, no "." or ",", number words turned into digits: "1.200 khán giả" -> "1200|khán giả", "hai vạn người" ->
+  "20000|người", "khoảng 1.200 khán giả" -> "1200|khoảng khán giả".
   Any other unit: NUMBER exactly as written: "2,5 km" -> "2,5|km", "1.500 tấn" -> "1.500|tấn".
 - A name holding a number (a division, a hill, a road) is not a quantity."""
 
 # --label kg: when and where the action of a fact took place, as two fields of the
 # fact (qualifiers of the relation), "X" when the sentence does not say.
 QUALIFIER_RULE = """- time, location = when and where the action of the relation took place, if the sentence says so; else "X".
-  "Đêm 15/5/1972, Sư đoàn 5 tấn công An Lộc" -> ("Sư đoàn 5", "attacked", "An Lộc", time "1972-05-15-X:X X NIGHT X");
-  "Việt Minh tấn công Pháp ở Hà Nội" -> ("Việt Minh", "attacked", "Pháp", location "Hà Nội").
+  "Đêm 3/8/1492, Colombo rời cảng Palos" -> ("Colombo", "left", "cảng Palos", time
+  "1492-08-03-X:X X NIGHT X"); "Mozart biểu diễn cho hoàng đế ở Viên" -> ("Mozart", "performed for", "hoàng đế",
+  location "Viên").
   Test: if the fact is still complete without the date or place, it is time / location; if not ("born on", "took
   place on", "stationed at", "captured" a place), it is the object and time / location are "X".
 - An event without a name of its own (an attack, a clash) is the relation, with its time and location; type
@@ -58,10 +60,10 @@ FIELD_RULES = """- relation is ALWAYS in English, even when the text is not: a s
 - subject = the entity or event the detail is about, named fully (not "the event"); object = the detail itself.
   Both in the text's language, names copied as written; dates and quantities in the fixed forms below.
 - subject and object are entities (a name or noun phrase), never an action, goal or clause: its verb goes into the
-  relation, what it acts on is the object, one fact per action. "Sư đoàn 5 tuyên bố tiêu diệt 1.200 quân" ->
-  ("Sư đoàn 5", "claimed to kill", "1200|quân"); "Việc Sư đoàn 5 mở Chiến dịch Tây Nguyên" -> ("Sư đoàn 5",
-  "launched", "Chiến dịch Tây Nguyên"). The object never repeats the relation. A state with no other entity
-  ("căn cứ thất thủ"): relation "had outcome", object "thất thủ", type OTHER."""
+  relation, what it acts on is the object, one fact per action. "Hãng tàu tuyên bố chở 1.200 khách" ->
+  ("Hãng tàu", "claimed to carry", "1200|khách"); "Việc nhà vua mở Hội chợ Mùa xuân" -> ("nhà vua", "opened",
+  "Hội chợ Mùa xuân"). The object never repeats the relation. A state with no other entity ("cây cầu sụp đổ"):
+  relation "had outcome", object "sụp đổ", type OTHER."""
 
 EXTRACT_PROMPT = """You extract atomic factual claims from one unit of the Wikipedia article "{title}" (section "{section}"). The unit is a {kind}.
 

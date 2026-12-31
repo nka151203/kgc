@@ -162,6 +162,11 @@ def print_report(report: dict) -> None:
               f"{g['mentioned_in_edges']} mentioned_in edges; facts {g['raw_facts']} -> {g['merged_facts']} "
               f"after merging ({g['facts_in_several_chunks']} stated in several chunks); "
               f"{g['entities_in_several_sections']} entities mentioned in several sections")
+    ys = run.get("years")
+    if ys:
+        print(f"  years not stated by the passage (set to X): {ys.get('years_dropped', 0)} in "
+              f"{ys.get('dates_with_year_dropped', 0)}/{ys.get('dates', 0)} extracted dates; "
+              f"{ys.get('dates_emptied', 0)} dates held only an invented year (fact dropped or time X)")
     if run.get("label") == "kg" and run.get("decide") == "facts" and run.get("graph"):   # fact pairs
         g = run["graph"]
         print(f"  fact pairs (the two graphs only): {g.get('fact_old', 0)} original / {g.get('fact_new', 0)} revised "

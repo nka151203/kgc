@@ -273,6 +273,54 @@ def canonical_date(s) -> str | None:
 # --------------------------------------------------------------------------- #
 # numbers
 # --------------------------------------------------------------------------- #
+# ---- a year the text does not state is not kept (applied to every extracted date) ----
+# The LM fills in a year that the passage does not write ("ngày 4 tháng 3" ->
+# "1972-03-04-..."): from the examples of the prompt, from what it knows of the
+# event, or from another year of the passage. Code keeps a year only when one
+# sentence of the passage the request saw writes it together with the date's month
+# and day (when the date has them); else the year becomes X. A short year at the
+# end of a range counts ("1946–47" -> 1947).
+_SENT_SPLIT = re.compile(r"(?<=[.!?;])\s+|\n+")
+_RANGE_YEAR = re.compile(r"(\d{2})(\d{2})\s*[–—-]\s*(\d{2})(?!\d)")
+
+
+def _years_in(sentence: str) -> set:
+    ys = {int(n) for n in re.findall(r"(?<!\d)\d{4}(?!\d)", sentence)}
+    ys |= {int(c + e) for c, _, e in _RANGE_YEAR.findall(sentence)}
+    return ys
+
+
+def _year_stated(p: tuple, sentences: list) -> bool:
+    y, mo, d = p[0], p[1], p[2]
+    for sent, nums, years in sentences:
+        if y in years and (mo is None or mo in nums) and (d is None or d in nums):
+            return True
+    return False
+
+
+def ground_years(date: str | None, source: str) -> tuple[str | None, int]:
+    """(the date with every year the passage does not state as X, years dropped).
+    None when nothing is left of the date (it only held an invented year)."""
+    v = parse_value(date)
+    if not v or v[0] != "date":
+        return date, 0
+    sentences = []
+    for sent in _SENT_SPLIT.split(source or ""):
+        sentences.append((sent, {int(n) for n in re.findall(r"\d+", sent)}, _years_in(sent)))
+    point = v[1][0] == v[1][1]
+    out, dropped = [], 0
+    for p in v[1][:1] if point else v[1]:
+        if p[0] is not None and not _year_stated(p, sentences):
+            p, dropped = (None, *p[1:]), dropped + 1
+        out.append(p)
+    a, b = (out[0], out[0]) if point else out
+    if all(x is None for x in a) and all(x is None for x in b):
+        return None, dropped
+    if not dropped:
+        return date, 0
+    return (_point_form(a) if a == b else f"{_point_form(a)}/{_point_form(b)}"), dropped
+
+
 _NUMBER_IN = re.compile(r"(?<![\w.,])(\d{1,3}(?:([.,])\d{3})(?:\2\d{3})*|\d+(?:[.,]\d+)?)(?![\w]|[.,]\d)")
 _UNIT_WORD = re.compile(r"\w+|[^\w\s.,;:!?()\[\]{}\"'\-–—/~]", flags=re.UNICODE)   # words and symbols (%, °)
 _AMBIGUOUS = re.compile(r"(\d{1,3})[.,](\d{3})")     # "1.500" / "1,500": thousands, or a decimal
