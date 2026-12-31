@@ -112,10 +112,16 @@ def embed_names_in_batches(joint: bool):
 
 
 def statements(g) -> list:
-    """[source, relation, target, " (time: ..., location: ...)"] of every statement."""
-    return [[g.names[src], rel, g.names[y if src == x else x],
-             GD.SectionDiff._qual_text(g, sorted(e.get("quals", {}).get((src, rel), set()), key=str))]
-            for (x, y), e in g.edges.items() for src, rel in e["items"]]
+    """[source, relation, target, " (time: ..., location: ...)", [{"time", "location"}, ...]]
+    of every statement: the qualifiers as text (edge label) and one entry per time it is stated."""
+    out = []
+    for (x, y), e in g.edges.items():
+        for src, rel in e["items"]:
+            qs = sorted(e.get("quals", {}).get((src, rel), set()), key=str)
+            quals = [{"time": g.names[t] if t else "", "location": g.names[loc] if loc else ""}
+                     for t, loc in qs if t or loc]
+            out.append([g.names[src], rel, g.names[y if src == x else x], GD.SectionDiff._qual_text(g, qs), quals])
+    return out
 
 
 def graph_pair(sd, findings: list) -> dict:

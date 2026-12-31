@@ -254,12 +254,74 @@
         cursor: grab;
         touch-action: none;
       }
-      #find {
-        width: 270px;
+      .side {
+        width: 290px;
         flex: none;
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        background: var(--panel);
+      }
+      #find {
+        flex: 1;
         overflow: auto;
         padding: 10px 12px;
+      }
+      #rel {
+        flex: none;
+        max-height: 55%;
+        overflow: auto;
+        padding: 10px 12px;
+        border-bottom: 1px solid var(--line);
+        background: var(--sel);
+        overflow-wrap: anywhere;
+      }
+      #rel h2 {
+        font-size: 13px;
+        margin: 0 0 6px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+      }
+      #rel h2 button {
+        padding: 0 7px;
+      }
+      #rel h3 {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--mut);
+        margin: 8px 0 2px;
+      }
+      #rel .ty {
+        display: inline-block;
+        font-size: 11px;
+        padding: 0 6px;
+        margin-left: 4px;
+        border: 1px solid var(--line);
+        border-radius: 9px;
         background: var(--panel);
+        color: var(--mut);
+      }
+      #rel table {
+        border-collapse: collapse;
+        margin-top: 3px;
+        width: 100%;
+      }
+      #rel td {
+        padding: 1px 6px 1px 0;
+        vertical-align: top;
+      }
+      #rel td:first-child {
+        color: var(--mut);
+        white-space: nowrap;
+      }
+      #rel code {
+        font-size: 12px;
+      }
+      #rel .sd {
+        font-size: 12px;
+        font-weight: 600;
       }
       #find h2 {
         font-size: 13px;
@@ -283,6 +345,21 @@
         paint-order: stroke;
         stroke: var(--bg);
         stroke-width: 4px;
+        pointer-events: auto;
+        cursor: pointer;
+      }
+      .eh {
+        fill: none;
+        stroke: transparent;
+        stroke-width: 12px;
+        cursor: pointer;
+      }
+      path.sel {
+        stroke-width: 4px !important;
+      }
+      text.el.sel {
+        fill: var(--ink);
+        font-weight: 600;
       }
       .n {
         cursor: move;
@@ -306,7 +383,7 @@
           height: 70vh;
           flex: none;
         }
-        #find {
+        .side {
           width: 100%;
         }
         .txt {
@@ -344,11 +421,15 @@
         ><span class="lg"><i style="background: var(--oldb); border-color: var(--old)"></i>chỉ bản cũ</span
         ><span class="lg"><i style="background: var(--newb); border-color: var(--new)"></i>chỉ bản mới</span
         ><span class="lg"><i style="border-color: var(--bad); border-width: 3px"></i>gây ra nhãn</span
-        ><span class="lg">nét đứt ≈ : SLM bảo là một</span>
+        ><span class="lg">nét đứt ≈ : SLM bảo là một</span
+        ><span class="lg">bấm vào một quan hệ để xem chi tiết</span>
       </div>
       <div class="g" hidden>
         <div id="panes" style="flex: 1; display: flex; min-width: 0"></div>
-        <div id="find"></div>
+        <div class="side">
+          <div id="rel" hidden></div>
+          <div id="find"></div>
+        </div>
       </div>
     </main>
     <script>
@@ -632,9 +713,68 @@
           if (m) c.scrollTop += m.getBoundingClientRect().top - c.getBoundingClientRect().top - c.clientHeight / 3;
         });
       }
-      function pick(ns) {
-        views.forEach((w) => w.hl(ns && ns.map(canon)));
+      function pick(ns, edge) {
+        views.forEach((w) => w.hl(ns && ns.map(canon), edge && edge.key));
         reference(ns);
+        relation(edge);
+      }
+      /* ---- the relation panel ----
+   A statement holds its qualifiers: [{time, location}, ...] from export_graphs.py, or, in an older
+   graphs.json, only the label text " (time: …, location: … | …)", which is parsed here. */
+      function quals(q, qs) {
+        if (qs) return qs;
+        const t = (q || "").trim().replace(/^\(/, "").replace(/\)$/, "");
+        return t
+          ? t.split(" | ").map((g) => {
+              const m = g.match(/^(?:time: (.*?))?(?:, )?(?:location: (.*))?$/) || [];
+              return { time: m[1] || "", location: m[2] || "" };
+            })
+          : [];
+      }
+      const SIDE = { old: "bản cũ", new: "bản mới" },
+        WHERE = { same: "có ở cả hai bản", old: "chỉ có ở bản cũ", new: "chỉ có ở bản mới" };
+      function entity(v) {
+        const ty = (s) => (v.types[s] ? `<span class="ty">${esc(v.types[s].toUpperCase())}</span>` : ""),
+          ss = ["old", "new"].filter((s) => v.names[s]);
+        const one =
+          ss.length < 2 || (v.names.old == v.names.new && (v.types.old || "") == (v.types.new || ""));
+        if (one) return `<div><b>${esc(v.names[ss[0]] || v.name)}</b>${ty(ss[0])}</div>`;
+        return ss.map((s) => `<div><span class="sd">${SIDE[s]}:</span> <b>${esc(v.names[s])}</b>${ty(s)}</div>`).join("");
+      }
+      function qualTable(gs) {
+        if (!gs.length) return `<div class="ty" style="margin:2px 0">không có thời gian / địa điểm</div>`;
+        const show = (x) => (x && x != "X" ? `<code>${esc(x)}</code>` : "—");
+        return gs
+          .map(
+            (g, i) =>
+              `<table>${gs.length > 1 ? `<tr><td colspan="2"><i>lần ${i + 1}</i></td></tr>` : ""}` +
+              `<tr><td>Thời gian</td><td>${show(g.time)}</td></tr><tr><td>Địa điểm</td><td>${show(g.location)}</td></tr></table>`,
+          )
+          .join("");
+      }
+      function relation(e) {
+        const box = $("rel");
+        box.hidden = !e;
+        if (!e) return (box.innerHTML = "");
+        const a = e.na,
+          b = e.nb;
+        let h = `<h2>${e.side == "slm" ? "Cặp thực thể SLM bảo là một" : "Quan hệ đã chọn"}<button title="Đóng">×</button></h2>`;
+        if (e.side == "slm") {
+          h += `<h3>Thực thể bản cũ</h3>${entity(a)}<h3>Thực thể bản mới</h3>${entity(b)}`;
+          h += `<h3>Gộp node</h3><div>SLM trả lời: cùng một thực thể${e.sim != null ? ` · cosine ${(+e.sim).toFixed(3)}` : ""}</div>`;
+        } else {
+          const ss = ["old", "new"].filter((s) => s in e.rs);
+          const key = (s) => e.rs[s] + JSON.stringify(e.qs[s]);
+          h += `<h3>Thực thể bắt đầu</h3>${entity(a)}<h3>Quan hệ · ${WHERE[e.side]}</h3>`;
+          if (ss.length == 2 && key("old") == key("new")) h += `<div><b>${esc(e.rs.old)}</b></div>${qualTable(e.qs.old)}`;
+          else
+            ss.forEach((s) => {
+              h += `<div style="margin-top:4px">${ss.length == 2 ? `<span class="sd">${SIDE[s]}:</span> ` : ""}<b>${esc(e.rs[s])}</b></div>${qualTable(e.qs[s])}`;
+            });
+          h += `<h3>Thực thể đích</h3>${entity(b)}`;
+        }
+        box.innerHTML = h;
+        box.querySelector("button").onclick = () => pick(null);
       }
       function diff(a, b) {
         const A = a.split(/(\s+)/),
@@ -670,7 +810,7 @@
         d.find.forEach((f) => {
           [f.old, f.new].forEach((x) => x && hot.add(canon(x)));
         });
-        const add = (x, t) => {
+        const add = (x, t, s) => {
           const k = canon(x);
           if (!N.has(k))
             N.set(k, {
@@ -679,7 +819,12 @@
               type: t[x] || "",
               side: O.has(k) && W.has(k) ? "same" : O.has(k) ? "old" : "new",
               hot: hot.has(k),
+              names: {},
+              types: {},
             });
+          const v = N.get(k);
+          v.names[s] ??= x;
+          v.types[s] ??= t[x] || "";
           return k;
         };
         for (const [s, T, Es] of [
@@ -687,14 +832,17 @@
           ["new", d.tn, d.new],
         ]) {
           if (which != "merge" && which != s) continue;
-          Object.keys(T).forEach((x) => add(x, T));
-          Es.forEach(([a, r, b, q]) => {
-            const x = add(a, T),
-              y = add(b, T),
+          Object.keys(T).forEach((x) => add(x, T, s));
+          Es.forEach(([a, r, b, q, qs]) => {
+            const x = add(a, T, s),
+              y = add(b, T, s),
               k = x + "|" + y + "|" + canon(r),
               e = E.get(k);
-            if (e) e.side = "same";
-            else E.set(k, { a: x, b: y, r: r + q, side: s });
+            if (e) {
+              e.side = "same";
+              e.rs[s] = r;
+              e.qs[s] = quals(q, qs);
+            } else E.set(k, { key: k, a: x, b: y, r: r + q, side: s, rs: { [s]: r }, qs: { [s]: quals(q, qs) } });
           });
         }
         if (which == "merge")
@@ -702,7 +850,7 @@
             if (y) {
               const x = canon(a),
                 z = canon(b);
-              N.has(x) && N.has(z) && E.set("~" + x + z, { a: x, b: z, r: "≈", side: "slm" });
+              N.has(x) && N.has(z) && E.set("~" + x + z, { key: "~" + x + z, a: x, b: z, r: "≈", side: "slm", sim: s });
             }
           });
         // a time / place that is only a qualifier has no edge of its own: hide it, it is written on the edge
@@ -863,10 +1011,13 @@
             g,
           );
           if (e.side != "slm") e.p.setAttribute("marker-end", `url(#m${which}${c})`);
+          e.h = el("path", { class: "eh" }, g);
+          e.na = M.get(e.a);
+          e.nb = M.get(e.b);
           e.t = el("text", { class: "el", "text-anchor": "middle" }, g);
           const f = e.r.replace(/\s+/g, " ");
           e.t.textContent = f.length > 42 ? f.slice(0, 40) + "…" : f;
-          el("title", {}, e.p).textContent = f;
+          el("title", {}, e.h).textContent = f;
         });
         G.N.forEach((v) => {
           v.g = el("g", { class: "n" }, g);
@@ -905,6 +1056,7 @@
               [x1, y1] = box(a, cx - a.x, cy - a.y),
               [x2, y2] = box(b, cx - b.x, cy - b.y);
             e.p.setAttribute("d", `M${x1} ${y1}Q${cx} ${cy} ${x2} ${y2}`);
+            e.h.setAttribute("d", `M${x1} ${y1}Q${cx} ${cy} ${x2} ${y2}`);
             e.t.setAttribute("x", (x1 + 2 * cx + x2) / 4);
             e.t.setAttribute("y", (y1 + 2 * cy + y2) / 4 - 3);
           });
@@ -939,8 +1091,9 @@
         );
         let dr = null;
         s.addEventListener("pointerdown", (ev) => {
-          const v = G.N.find((v) => v.g.contains(ev.target));
-          dr = { v, x: ev.clientX, y: ev.clientY, m: 0 };
+          const v = G.N.find((v) => v.g.contains(ev.target)),
+            e = v ? null : G.E.find((e) => e.h == ev.target || e.t == ev.target);
+          dr = { v, e, x: ev.clientX, y: ev.clientY, m: 0 };
           s.setPointerCapture(ev.pointerId);
         });
         s.addEventListener("pointermove", (ev) => {
@@ -961,11 +1114,18 @@
           }
         });
         s.addEventListener("pointerup", () => {
-          if (dr && dr.m < 4) pick(dr.v ? [dr.v.name] : null);
+          if (dr && dr.m < 4)
+            if (dr.v) pick([dr.v.name]);
+            else if (dr.e) pick([dr.e.na.name, dr.e.nb.name], dr.e);
+            else pick(null);
           dr = null;
         });
         s.addEventListener("pointercancel", () => (dr = null));
-        function hl(ks) {
+        function hl(ks, ek) {
+          G.E.forEach((e) => {
+            e.p.classList.toggle("sel", e.key == ek);
+            e.t.classList.toggle("sel", e.key == ek);
+          });
           const on = ks && ks.filter((k) => M.has(k));
           const nb = new Set(on || []);
           if (on)
@@ -995,6 +1155,7 @@
         });
         html = [a, b];
         reference(null);
+        relation(null);
         $("panes").innerHTML = "";
         views = mode == "merge" ? [view("merge", "")] : [view("old", "Đồ thị bản cũ"), view("new", "Đồ thị bản mới")];
         views.forEach((v) => v.fit());
