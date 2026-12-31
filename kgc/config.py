@@ -31,10 +31,11 @@ EXTRACT_TEMPERATURE = 0.0    # temperature of each extraction request (greedy: t
                              # facts); None = not sent, the server's default
 
 # ---- paraphrase gate (kgc/paraphrase.py), before the conflict rules ----
-PARAPHRASE_GATE = True       # True: a section whose revised graph is a paraphrase of the original one gets
-                             # PARAPHRASE and no conflict rule is asked; False: the rules alone (older runs)
-PARAPHRASE_TAU = 0.8         # S = coverage(old -> new) * (1 - conflict) >= this -> PARAPHRASE. Fixed, not tuned
-                             # on the gold labels (the AUC of S is reported, it does not depend on it)
+PARAPHRASE_GATE = True       # True: a section the gate finds a paraphrase gets PARAPHRASE and no conflict rule
+                             # is asked; False: the rules alone (older runs). No SLM: sentence embeddings and token
+                             # distances, with NODE_ASK_THRESHOLD (cosine) and NODE_FUZZY_THRESHOLD (fuzzy) below
+PARAPHRASE_TAU = 0.8         # S = sentences kept * units kept * (no value changed) >= this -> PARAPHRASE. Fixed,
+                             # not tuned on the gold labels (the AUC of S is reported, it does not depend on it)
 
 # ---- graph diff (kgc/graphdiff.py) ----
 NODE_ASK_THRESHOLD = 0.75    # graph alignment: an original-only and a revised-only node whose names have an

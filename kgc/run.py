@@ -498,7 +498,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         check_params["temperature"] = args.check_temperature
     n_check_fail = 0
 
-    def ask(jobs, label, parse=parse_yes_no):
+    def ask(jobs, label):
         nonlocal n_check_fail
         flat = [(k, i, p) for k, ps in jobs.items() for i, p in enumerate(ps)]
         res = run_pool(lambda job: llm.complete(job[2], **check_params), flat, args.workers, label) if flat else []
@@ -507,29 +507,20 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
             if isinstance(r, Exception):
                 n_check_fail += 1
             else:
-                answers[k][i] = parse(r[0])
+                answers[k][i] = parse_yes_no(r[0])
         return answers
 
     titles_of = {u["key"]: titles[u["key"][0]] for u in with_hunks}
 
-    # ---- 4a. paraphrase gate (kgc/paraphrase.py): the graphs alone; a PARAPHRASE section skips the rules ----
+    # ---- 4a. paraphrase gate (kgc/paraphrase.py, no SLM): a PARAPHRASE section skips the rules ----
     gate = {}
     if args.paraphrase_gate:
-        from kgc.paraphrase import ParaphraseCheck, parse_relation
+        from kgc.paraphrase import ParaphraseCheck
         unit_of = {u["key"]: u for u in with_hunks}
         gate = {k: ParaphraseCheck(*sd._raw, unit_of[k]["section"], unit_of[k]["hunks"], unit_of[k]["new"], kg_embed,
-                                   tau=args.paraphrase_tau, merge_threshold=args.edge_merge_threshold)
+                                   tau=args.paraphrase_tau, cos_threshold=args.node_ask_threshold,
+                                   fuzzy_threshold=args.node_fuzzy_threshold)
                 for k, sd in diffs.items()}
-        ans = ask({k: pc.entity_prompts(titles_of[k]) for k, pc in gate.items()}, "paraphrase: same-entity")
-        for k, pc in gate.items():
-            pc.set_entity_answers(ans[k])
-        ans = ask({k: pc.relation_prompts(titles_of[k]) for k, pc in gate.items()}, "paraphrase: relation",
-                  parse=parse_relation)
-        for k, pc in gate.items():
-            pc.set_relation_answers(ans[k])
-        ans = ask({k: pc.final_prompts(titles_of[k]) for k, pc in gate.items()}, "paraphrase: functional / path")
-        for k, pc in gate.items():
-            pc.set_final_answers(ans[k])
     ruled = {k: sd for k, sd in diffs.items() if k not in gate or not gate[k].is_paraphrase}
 
     # graph alignment first: original-only / revised-only nodes with close names -> "same entity?"
@@ -729,8 +720,9 @@ def main():
                     help="--label kg: an original statement left apart and its closest revised one above this "
                          "cosine -> one yes/no SLM question; only a 'no' gives EVENT_CONFLICT")
     ap.add_argument("--paraphrase-gate", action=argparse.BooleanOptionalAction, default=cfg["PARAPHRASE_GATE"],
-                    help="--label kg: decide PARAPHRASE first from the two graphs (kgc/paraphrase.py); only the "
-                         "other sections go to the conflict rules (--no-paraphrase-gate: the rules alone)")
+                    help="--label kg: decide PARAPHRASE first, without the SLM (kgc/paraphrase.py: sentence "
+                         "embeddings, kept dates / numbers / names); only the other sections go to the conflict rules "
+                         "(--no-paraphrase-gate: the rules alone)")
     ap.add_argument("--paraphrase-tau", type=float, default=cfg["PARAPHRASE_TAU"],
                     help="--label kg: S >= this -> PARAPHRASE (fixed, not tuned)")
     ap.add_argument("--check-max-tokens", type=int, default=cfg["CHECK_MAX_TOKENS"],
