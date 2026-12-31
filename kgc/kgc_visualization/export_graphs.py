@@ -40,12 +40,15 @@ def run_flags(run: dict) -> list[str]:
     flags = ["--versions", *run["versions"], "--limit-docs", str(run["docs"])]
     if not run.get("single_label", True):
         flags.append("--multi-label")
-    for k, v in run["params"].items():
+    params = {"extract_temperature": None, **run["params"]}    # runs before the setting sent no temperature
+    for k, v in params.items():
         flag = "--" + k.replace("_", "-")
         if isinstance(v, bool):
             flags += [flag] if v else []
         elif v is not None:
             flags += [flag, str(v)]
+        elif k == "extract_temperature":
+            flags += [flag, "server"]
     return flags
 
 

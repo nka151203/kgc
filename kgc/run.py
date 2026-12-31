@@ -444,6 +444,8 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     run_dir.mkdir(parents=True, exist_ok=True)
     keys = list(prompts)
     params = {"max_tokens": args.max_tokens} if args.max_tokens else {}
+    if args.extract_temperature is not None:
+        params["temperature"] = args.extract_temperature
     raw = run_pool(lambda prompt: llm.complete(prompt, **params), keys, args.workers, "extract")
     n_request_fail = n_empty = n_salvaged = n_capped = 0
     for k, res in zip(keys, raw):
@@ -568,7 +570,7 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
         "answers_at_max_tokens": n_capped, "salvaged_answers": n_salvaged, "check_failures": n_check_fail,
         "graph": dict(graph_totals),
         "config": args.config_file,
-        "params": {k: getattr(args, k) for k in ("extract", "max_tokens", "edit_scope",
+        "params": {k: getattr(args, k) for k in ("extract", "max_tokens", "extract_temperature", "edit_scope",
                                                  "context_sentences", "chunk_tokens",
                                                  "chunk_overlap", "node_ask_threshold",
                                                  "node_ask_top_k", "edge_merge_threshold",
@@ -580,6 +582,11 @@ def run_graph(args, annotations, doc_keys, titles, out_dir):
     (run_dir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print_report(report)
     print(f"\nresults: {run_dir}")
+
+
+def temperature(s: str) -> float | None:
+    """--extract-temperature: a number, or 'server' / 'none' (not sent)."""
+    return None if s.lower() in ("server", "none") else float(s)
 
 
 def load_config(path: Path | None):
@@ -634,6 +641,9 @@ def main():
                          "records (ablation)")
     ap.add_argument("--max-tokens", type=int, default=cfg["MAX_TOKENS"],
                     help="--label kg: cap on each extraction answer (0 = server default)")
+    ap.add_argument("--extract-temperature", type=temperature, default=cfg["EXTRACT_TEMPERATURE"],
+                    help="--label kg: temperature of each extraction request ('server' = not sent, the server's "
+                         "default)")
     ap.add_argument("--chunk-tokens", type=int, default=cfg["CHUNK_TOKENS"], help="MiniRAG chunk size (tiktoken gpt-4o tokens)")
     ap.add_argument("--chunk-overlap", type=int, default=cfg["CHUNK_OVERLAP"], help="MiniRAG chunk overlap (tokens)")
     ap.add_argument("--node-ask-threshold", type=float, default=cfg["NODE_ASK_THRESHOLD"],

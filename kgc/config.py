@@ -27,6 +27,8 @@ CHUNK_TOKENS = 1200          # MiniRAG chunk size (tiktoken gpt-4o tokens); spli
                              # one group of changes
 CHUNK_OVERLAP = 100          # MiniRAG chunk overlap (tokens)
 MAX_TOKENS = 8192            # cap on each extraction answer (0 = server default)
+EXTRACT_TEMPERATURE = 0.0    # temperature of each extraction request (greedy: the same text gives the same
+                             # facts); None = not sent, the server's default. The yes/no questions are not changed
 
 # ---- graph diff (kgc/graphdiff.py) ----
 NODE_ASK_THRESHOLD = 0.7     # graph alignment: an original-only and a revised-only node whose names have an
