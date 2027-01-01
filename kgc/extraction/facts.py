@@ -1,6 +1,6 @@
 """
-Fact extraction (the old KGC representation, kgc/prompts.py EXTRACT_PROMPT) as
-the input of the MiniRAG-style graph (kgc/minirag.py EntityGraph).
+Fact extraction (the old KGC representation, kgc/extraction/prompts.py EXTRACT_PROMPT) as
+the input of the MiniRAG-style graph (kgc/graph/entity_graph.py EntityGraph).
 
 The small LM lists atomic facts as JSON, one call per chunk, seven fields:
   {"subject", "subject_type", "relation", "object", "object_type", "time", "location"}
@@ -9,9 +9,9 @@ form YYYY-MM-DD-hh:mm SEASON PART MOD (an interval START/END), a quantity in the
 fixed form NUMBER|UNIT (a range LOW/HIGH|UNIT). time / location = when and where
 the action of the relation took place (qualifiers of the relation), "X" when not
 stated. No "evidence" or "value": they cost output tokens.
-Code finds what they gave: the typed value of an entity (kgc/values.py
+Code finds what they gave: the typed value of an entity (kgc/graph/values.py
 entity_value: a date in the fixed form, the number of a QUANTITY) and the sentence
-of a statement in the hunk (kgc/graphdiff.py).
+of a statement in the hunk (kgc/ablations/rules/graphdiff.py).
 Code turns each fact into graph records:
   subject  -> entity node of subject_type, with its value
   object   -> entity node of object_type, with its value
@@ -28,8 +28,8 @@ import re
 from collections import Counter
 
 from common.llm_json import parse_json_object
-from .prompts import FORM_RULES, EXTRACT_PROMPT, FACT_TYPES, type_definitions
-from .values import canonical_date, entity_value, ground_years, quantity_form
+from kgc.extraction.prompts import FORM_RULES, EXTRACT_PROMPT, FACT_TYPES, type_definitions
+from kgc.graph.values import canonical_date, entity_value, ground_years, quantity_form
 
 UNIT_KIND = "part of a section (text, and tables in markdown)"
 
@@ -60,7 +60,7 @@ def _entity(v) -> str | None:
     return None if s is None or s.lower() in _PLACEHOLDERS else s
 
 
-# years the passage does not state, set to X (kgc/values.py ground_years); read by kgc/run.py
+# years the passage does not state, set to X (kgc/graph/values.py ground_years); read by kgc/run.py
 YEAR_STATS = Counter()
 
 

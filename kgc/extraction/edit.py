@@ -2,16 +2,18 @@
 Extraction of an edit: the changed sentences only, with context sentences.
 
 --edit-scope split (default): each side in its own call (build_side_prompt,
-kgc/prompts.py SIDE_EXTRACT_PROMPT). The call sees one revision only (its
+kgc/extraction/prompts.py SIDE_EXTRACT_PROMPT). The call sees one revision only (its
 changed sentences and its own context sentences), so no fact of
-the other revision can leak into its graph.
+the other revision can leak into its graph. With --atomic-facts (default) a split
+request takes two calls (ATOM, arXiv 2510.22590): the same passages -> atomic,
+self-contained statements (ATOMIC_PROMPT) -> facts of all of them (ATOMIC_TUPLE_PROMPT).
 
 --edit-scope joint (ablation): one call gets both sides.
 
 Extracting the old and the new section in two separate calls lets the small LM
 name the same entity and word the same relation differently on the two sides,
 so few old nodes find their counterpart in the new graph. Here one call gets
-the changed sentences of both sides together (kgc/prompts.py JOINT_EXTRACT_PROMPT)
+the changed sentences of both sides together (kgc/extraction/prompts.py JOINT_EXTRACT_PROMPT)
 and lists the facts of each side, with the same names for the same things.
 The LM still only extracts: it does not compare the texts or give labels.
 
@@ -22,20 +24,24 @@ The LM still only extracts: it does not compare the texts or give labels.
                                  larger than that is cut into aligned pieces
                                  (i-th chunk of each side, MiniRAG chunking)
   build_side_prompt(...)         split: one prompt per group and side, that side's text only
+  build_atomic_prompt(...)       split --atomic-facts, step 1: the same passages -> atomic statements
+  parse_statements(text)         step 1's answer -> list of statements
+  build_tuple_prompt(...)        step 2: the statements -> facts (one call for all of them)
   build_prompt(...)              joint: one prompt per group
   parse_response(text)           -> (old ents, old rels, new ents, new rels, salvaged)
 """
 from __future__ import annotations
 
 import difflib
+import json
 import re
 
 from common.diff import split_sentences, word_changes
 from common.llm_json import parse_json_object
-from .chunking import chunking_by_token_size, count_tokens
-from .facts import _fact, _salvage, facts_to_records
-from .prompts import (FORM_RULES, JOINT_CHANGE, JOINT_EXTRACT_PROMPT, SIDE_EXTRACT_PROMPT,
-                      SIDE_PASSAGE, type_definitions)
+from kgc.extraction.chunking import chunking_by_token_size, count_tokens
+from kgc.extraction.facts import _fact, _salvage, facts_to_records
+from kgc.extraction.prompts import (ATOMIC_PROMPT, ATOMIC_TUPLE_PROMPT, FORM_RULES, JOINT_CHANGE, JOINT_EXTRACT_PROMPT,
+                      SIDE_EXTRACT_PROMPT, SIDE_PASSAGE, type_definitions)
 
 NONE = "(none)"
 
@@ -123,6 +129,51 @@ def build_side_prompt(title: str, section: str, group: list[dict], side: str) ->
                        for k, c in enumerate(parts, 1))
     return SIDE_EXTRACT_PROMPT.format(title=title, section=section, types=type_definitions(short=True),
                                       date_rule=FORM_RULES, passages=blocks)
+
+
+def _side_passages(group: list[dict], side: str) -> str | None:
+    before, after = ("before_old", "after_old") if side == "old" else ("before", "after")
+    parts = [c for c in group if c[side]]
+    return "\n".join(SIDE_PASSAGE.format(k=k, before=c[before] or NONE, text=c[side], after=c[after] or NONE)
+                     for k, c in enumerate(parts, 1)) if parts else None
+
+
+def build_atomic_prompt(title: str, section: str, group: list[dict], side: str) -> str | None:
+    """--atomic-facts step 1 (ATOM): the passages of build_side_prompt -> atomic statements."""
+    blocks = _side_passages(group, side)
+    return ATOMIC_PROMPT.format(title=title, section=section, passages=blocks) if blocks else None
+
+
+def _unquote(m: str) -> str:
+    try:
+        return json.loads(f'"{m}"')
+    except ValueError:
+        return m
+
+
+def parse_statements(response: str) -> list[str]:
+    """Step 1's answer -> its statements, in order, without repeats. A cut-off
+    answer keeps the complete quoted statements."""
+    text = re.sub(r"<think>.*?</think>", "", response or "", flags=re.DOTALL)
+    obj = parse_json_object(text)
+    if isinstance(obj, dict) and isinstance(obj.get("statements"), list):
+        raw = [x for x in obj["statements"] if isinstance(x, str)]
+    else:
+        body = text.split('"statements"', 1)[-1]
+        raw = [_unquote(m) for m in re.findall(r'"((?:[^"\\]|\\.)*)"', body)]
+    out, seen = [], set()
+    for x in (" ".join(x.split()) for x in raw):
+        if x and x not in seen:
+            seen.add(x)
+            out.append(x)
+    return out
+
+
+def build_tuple_prompt(title: str, section: str, statements: list[str]) -> str:
+    """--atomic-facts step 2: every statement of one request -> facts, in one call."""
+    lines = "\n".join(f"{k}. {x}" for k, x in enumerate(statements, 1))
+    return ATOMIC_TUPLE_PROMPT.format(title=title, section=section, types=type_definitions(short=True),
+                                      date_rule=FORM_RULES, statements=lines)
 
 
 def group_origin(group: list[dict], side: str | None = None) -> frozenset:

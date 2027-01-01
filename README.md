@@ -6,7 +6,7 @@ Dữ liệu: HKGC (65 bài; so `v0` với `v1`, `v2`, `v3`; 1632 đoạn đượ
 |---|---|---|
 | WikiSTAR | đưa section cũ + mới vào một prompt, LLM chọn nhãn (giữ nguyên prompt, parser của WikiSTAR) | `baseline/wikistar/run.py` |
 | diff_llm | diff câu rồi LLM chọn nhãn, không KG (đối chứng cho KGC) | `baseline/diff_llm/run.py` |
-| **KGC** | SLM trích fact của các câu bị sửa → hai đồ thị nhỏ → ghép cặp fact cũ ↔ mới, SLM xác nhận cặp nào mâu thuẫn và loại gì (chỉ thấy fact, không thấy câu) | `kgc/run.py` |
+| **KGC** | SLM tách các câu bị sửa thành câu atomic rồi trích fact → hai đồ thị nhỏ → ghép cặp fact cũ ↔ mới, SLM xác nhận cặp nào mâu thuẫn và loại gì (chỉ thấy fact, không thấy câu) | `kgc/run.py` |
 
 Tài liệu chi tiết (thư mục `.docs/`):
 - `.docs/kgc_pipeline.md`: thiết kế KGC (dạng fact, ngày, số lượng, metadata, các luật so đồ thị, bước xác nhận, ablation, toàn bộ tham số);
@@ -23,17 +23,17 @@ CDC/
 ├── common/              # dùng chung: config.py (THINKING, MULTI_LABEL), llm.py, sections.py (ghép section),
 │                        #   diff.py, evaluate.py, labels.py, length_analysis.py
 ├── kgc/
-│   ├── run.py           # pipeline + CLI
+│   ├── run.py           # CLI (cờ, config)
 │   ├── config.py        # hyperparameter
-│   ├── prompts.py       # prompt trích xuất và câu hỏi cho SLM
-│   ├── joint.py         # trích fact của câu bị sửa (mỗi bên 1 request)
-│   ├── minirag.py       # đồ thị thực thể (node theo tên chuẩn hóa, metadata time/location trên cạnh)
-│   ├── values.py        # chuẩn hóa và so ngày / số lượng
-│   ├── factdiff.py      # so từng cặp fact của hai đồ thị -> nhãn (mặc định, chỉ dùng KG)
-│   ├── graphdiff.py     # ablation --decide rules: luật so node + câu hỏi có/không
-│   ├── confirm.py       # ablation --decide rules: xác nhận A / B / C kèm câu gốc
-│   ├── paraphrase.py    # ablation: cổng paraphrase chạy trước, mặc định tắt
-│   └── kgc_visualization/  # xem hai đồ thị trên web
+│   ├── pipeline.py      # phương pháp: section -> trích xuất -> hai đồ thị -> quyết định -> nhãn
+│   ├── extraction/      # edit.py (mỗi bên 1 request: câu atomic -> fact), facts.py (fact JSON, ground năm),
+│   │                    #   chunking.py, prompts.py
+│   ├── graph/           # entity_graph.py (node theo tên chuẩn hóa, time/location trên cạnh), values.py (ngày, số)
+│   ├── decision/        # factdiff.py (cặp fact của hai đồ thị -> nhãn, chỉ dùng KG), prompts.py, labels.py
+│   ├── evaluate.py, util.py
+│   ├── ablations/       # rules/ (--decide rules: graphdiff, confirm, cổng paraphrase),
+│   │                    #   llm_label/ (--label llm), records.py (--extract records)
+│   └── viz/             # xem hai đồ thị trên web
 ├── baseline/wikistar/   # WikiSTAR (wikistar_src/: copy nguyên văn, MIT)
 ├── baseline/diff_llm/
 └── result/<phương pháp>/<model>/
@@ -65,9 +65,9 @@ Chạy từ thư mục cha của `CDC/`. Mọi script có `--dry-run` (không g�
 ```bash
 python CDC/baseline/wikistar/run.py
 python CDC/baseline/diff_llm/run.py
-python CDC/kgc/run.py                       # kết quả: result/kgc/<model>/kg_split/
+python CDC/kgc/run.py                       # kết quả: result/kgc/<model>/kg_split_atomic/ (--no-atomic-facts: kg_split/)
 python CDC/kgc/run.py --limit-docs 4        # chạy thử
-python CDC/common/length_analysis.py wikistar=CDC/result/wikistar/<model> kgc=CDC/result/kgc/<model>/kg_split
+python CDC/common/length_analysis.py wikistar=CDC/result/wikistar/<model> kgc=CDC/result/kgc/<model>/kg_split_atomic
 ```
 
 ## KGC tóm tắt

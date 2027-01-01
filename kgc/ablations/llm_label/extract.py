@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 from common.llm_json import parse_json_object
-from .values import entity_value
-from .prompts import DATE_RULE, EXTRACT_PROMPT, FACT_TYPES, type_definitions
+from kgc.graph.values import entity_value
+from kgc.extraction.prompts import DATE_RULE, EXTRACT_PROMPT, FACT_TYPES, type_definitions
 
 
 def build_extract_prompt(title: str, unit: dict) -> str:

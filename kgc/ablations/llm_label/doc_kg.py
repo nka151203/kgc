@@ -17,23 +17,15 @@ graph: two kinds of nodes.
 Entity nodes are typed (PERSON / LOCATION) by the roles they play in the facts
 of the whole article, not by one sentence.
 
-kgc/compare.py queries it for the context of an edit.
+kgc/ablations/llm_label/compare.py queries it for the context of an edit.
 """
 from __future__ import annotations
 
-import math
-import re
 from collections import Counter, defaultdict
 
+from kgc.util import _contains, _dot, _unit, norm
+
 ENTITY_OBJECT_TYPES = {"PERSON", "LOCATION"}
-_CITE = re.compile(r"\[\^\d+\]")
-_PUNCT = re.compile(r"[^\w\s]", flags=re.UNICODE)
-
-
-def norm(text: str) -> str:
-    text = _CITE.sub(" ", text or "").casefold()     # [^N]: the Markdown footnote format of the input
-    text = _PUNCT.sub(" ", text)
-    return re.sub(r"\s+", " ", text).strip()
 
 
 def tokens(text: str) -> set[str]:
@@ -44,11 +36,6 @@ def jaccard(a: set, b: set) -> float:
     return len(a & b) / len(a | b) if a and b else 0.0
 
 
-def _contains(seq: list[str], sub: list[str]) -> bool:
-    n = len(sub)
-    return any(seq[i:i + n] == sub for i in range(len(seq) - n + 1))
-
-
 def strings_differ(a: str, b: str) -> bool:
     """Values differ unless equal after normalization or one is a contiguous
     *word* sequence of the other (more / less specific). Word level, so that
@@ -57,15 +44,6 @@ def strings_differ(a: str, b: str) -> bool:
     if not ta or not tb or ta == tb:
         return False
     return not (_contains(ta, tb) or _contains(tb, ta))
-
-
-def _unit(v) -> list[float]:
-    n = math.sqrt(sum(x * x for x in v))
-    return [x / n for x in v] if n else []
-
-
-def _dot(u, v) -> float:
-    return sum(a * b for a, b in zip(u, v)) if u and v else 0.0
 
 
 def _initials(a: str, b: str) -> bool:

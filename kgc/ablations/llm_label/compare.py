@@ -18,9 +18,10 @@ from __future__ import annotations
 
 from common.llm_json import parse_json_object
 
-from .graph import DocKG, ENTITY_OBJECT_TYPES, _contains, _dot, _initials, _unit, jaccard, norm, strings_differ, tokens
-from .values import compatible, date_value, parse_value
-from .prompts import FACT_TYPES
+from kgc.ablations.llm_label.doc_kg import DocKG, ENTITY_OBJECT_TYPES, _initials, jaccard, strings_differ, tokens
+from kgc.util import _contains, _dot, _unit, norm
+from kgc.graph.values import compatible, date_value, parse_value
+from kgc.extraction.prompts import FACT_TYPES
 
 FIELDS = ("subject", "relation", "object", "time")
 

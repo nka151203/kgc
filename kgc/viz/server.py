@@ -1,12 +1,12 @@
 """
 Local web page to look at the graph pairs of a KGC run (standard library only):
 
-    python3 kgc/kgc_visualization/server.py                               # newest run in result/kgc
-    python3 kgc/kgc_visualization/server.py result/kgc/<model>/<run>      # one run
-    python3 kgc/kgc_visualization/server.py pairs.json                    # a file in the form of graphs.json
+    python3 kgc/viz/server.py                               # newest run in result/kgc
+    python3 kgc/viz/server.py result/kgc/<model>/<run>      # one run
+    python3 kgc/viz/server.py pairs.json                    # a file in the form of graphs.json
 
 then open http://localhost:8765 (--port to change). The graphs of a run are
-built the first time (kgc/kgc_visualization/export_graphs.py, no LLM request) and again when
+built the first time (kgc/viz/export_graphs.py, no LLM request) and again when
 the run is newer than its graphs.json: after a new run, reload the page.
 """
 from __future__ import annotations

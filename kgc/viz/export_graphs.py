@@ -1,7 +1,7 @@
 """
 Rebuild the graph pairs of a finished KGC run (--label kg) for the viewer:
 
-    python3 kgc/kgc_visualization/export_graphs.py result/kgc/<model>/<run>
+    python3 kgc/viz/export_graphs.py result/kgc/<model>/<run>
 
 The run stores its labels but not its graphs, so the method is replayed on a
 copy of its llm_cache.jsonl, with the flags kept in metrics.json. No LLM request
@@ -27,7 +27,9 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 import common.llm as L  # noqa: E402
-import kgc.graphdiff as GD  # noqa: E402
+import kgc.ablations.rules.graphdiff as GD  # noqa: E402
+import kgc.decision.factdiff as FD  # noqa: E402
+import kgc.pipeline as P  # noqa: E402
 import kgc.run as R  # noqa: E402
 from common.data import load_annotations, load_jsonl  # noqa: E402
 from common.sections import paragraph_section  # noqa: E402
@@ -41,12 +43,14 @@ def run_flags(run: dict) -> list[str]:
     if not run.get("single_label", True):
         flags.append("--multi-label")
     # settings added later, at the value that reproduces runs made before them:
-    # no temperature sent, no fuzzy gate on graph alignment, no paraphrase gate, no confirmation, graph rules
+    # no temperature sent, no fuzzy gate on graph alignment, no paraphrase gate, no confirmation, graph rules,
+    # one extraction call per request (no atomic statements)
     params = {"extract_temperature": None, "check_temperature": None, "node_fuzzy_threshold": -1.0,
-              "paraphrase_gate": False, "confirm": False, "decide": "rules", **run["params"]}
+              "paraphrase_gate": False, "confirm": False, "decide": "rules", "atomic_facts": False,
+              **run["params"]}
     for k, v in params.items():
         flag = "--" + k.replace("_", "-")
-        if k in ("paraphrase_gate", "confirm"):      # either may be on by default: say both ways
+        if k in ("paraphrase_gate", "confirm", "atomic_facts"):      # may be on by default: say both ways
             flags += [flag if v else f"--no-{k.replace('_', '-')}"]
         elif isinstance(v, bool):
             flags += [flag] if v else []
@@ -97,9 +101,9 @@ def disk_embeddings():
 def embed_names_in_batches(joint: bool):
     """The method embeds names section by section; ask for all of them at once
     after the extraction, so the replay sends few requests."""
-    from kgc.facts import parse_response as parse_facts
-    from kgc.joint import parse_response as parse_joint
-    pool = R.run_pool
+    from kgc.extraction.edit import parse_response as parse_joint
+    from kgc.extraction.facts import parse_response as parse_facts
+    pool = P.run_pool
 
     def run_pool(fn, jobs, workers, label):
         out = pool(fn, jobs, workers, label)
@@ -116,7 +120,7 @@ def embed_names_in_batches(joint: bool):
                 texts |= {e["name"] for e in ents} | {q["description"] for q in rels}
             L.Embedder().embed(sorted(texts - {""}))
         return out
-    R.run_pool = run_pool
+    P.run_pool = run_pool
 
 
 def statements(g) -> list:
@@ -161,12 +165,12 @@ def export(run_dir: Path) -> Path:
     disk_embeddings()
     embed_names_in_batches(run["params"]["edit_scope"] == "joint")
 
-    section_pairs = R.section_pairs
+    section_pairs = P.section_pairs
 
     def capture(*args, **kw):
         captured["units"], captured["sections"] = section_pairs(*args, **kw)
         return captured["units"], captured["sections"]
-    R.section_pairs = capture
+    P.section_pairs = capture
     findings = GD.SectionDiff.findings
 
     def dump(self):
@@ -174,7 +178,6 @@ def export(run_dir: Path) -> Path:
         pairs[id(self.hunks)] = graph_pair(self, out)
         return out
     GD.SectionDiff.findings = dump
-    import kgc.factdiff as FD
     fact_findings = FD.FactDiff.findings
 
     def dump_facts(self):

@@ -1,7 +1,7 @@
 """
 Confirmation of the findings of the graph rules (--label kg, --confirm).
 
-The graph rules (kgc/graphdiff.py) are sensitive but not precise: two
+The graph rules (kgc/ablations/rules/graphdiff.py) are sensitive but not precise: two
 extractions of two revisions always differ somewhere, so almost every section
 gets a finding, paraphrases included. Each finding with a label (but a lost
 citation marker, decided by code) is shown to the SLM with the original
@@ -19,8 +19,8 @@ from __future__ import annotations
 import re
 
 from common.diff import split_sentences
-from .graphdiff import words
-from .prompts import CONFIRM_PROMPT
+from kgc.ablations.rules.graphdiff import words
+from kgc.ablations.rules.prompts import CONFIRM_PROMPT
 
 MAX_NEW_CHARS = 1200        # a longer revised passage: its 4 sentences sharing most words, in order
 TOP_SENTENCES = 4

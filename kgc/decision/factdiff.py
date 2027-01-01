@@ -2,7 +2,7 @@
 Labels from fact pairs of the two graphs (--label kg --decide facts, the default).
 
 Input: the graph of the original side g_old and of the revised side g_new of one
-changed section (kgc/minirag.py EntityGraph, extracted from the changed
+changed section (kgc/graph/entity_graph.py EntityGraph, extracted from the changed
 sentences), nothing else: no sentence, no section text. The citation markers
 [^N] are part of the graphs (EntityGraph.citations, recorded when the graphs are
 built: the original from its changed sentences, the revision from its whole
@@ -46,6 +46,11 @@ several slots, or slots that differ but mean the same.
   8. merge      facts with the same replaced slot (old -> new) count once
   9. citations  a marker of the original graph missing from the revised graph
                 -> INFO_LOSS
+  season->month the one replaced slot is a season of the original written as a
+                month in the revision (values.py: "info_loss", the month has no
+                ground in the original) -> INFO_LOSS, rule-based: no question at
+                all when it is the only different slot; otherwise the pair still
+                needs the confirmation (B), but no kind question
   nothing left -> NO_CHANGE (PARAPHRASE)
 
 Every question uses temperature 0; an answer with no readable letter is asked
@@ -58,11 +63,11 @@ from __future__ import annotations
 import difflib
 import re
 
-from . import config as C
-from .graph import _dot, _unit
-from .minirag import TYPE_TO_LABEL, EntityGraph, canon_name
-from .prompts import FACT_CONFIRM_PROMPT, FACT_FILTER_ITEM, FACT_FILTER_PROMPT, FACT_KIND_PROMPT
-from .values import parse_value, time_shift, decide
+from kgc import config as C
+from kgc.util import _dot, _unit
+from kgc.graph.entity_graph import TYPE_TO_LABEL, EntityGraph, canon_name
+from kgc.decision.prompts import FACT_CONFIRM_PROMPT, FACT_FILTER_ITEM, FACT_FILTER_PROMPT, FACT_KIND_PROMPT
+from kgc.graph.values import parse_value, time_shift, decide
 
 SLOTS = ("subject", "relation", "object", "time", "location")
 KINDS = {"A": "PERSON_CONFLICT", "B": "LOCATION_CONFLICT", "C": "TIME_CONFLICT", "D": "QUANTITY_CONFLICT",
@@ -155,10 +160,13 @@ class FactDiff:
             if not diffs:
                 self.n_no_slot += 1
                 continue
+            replaced = [d for d in diffs if d["replaced"]]
+            season = len(replaced) == 1 and replaced[0]["verdict"] == "info_loss"
             self.pairs.append({"old": a, "new": b, "cands": [self.new[j] for j in cands],
                                "near": [self.new[j] for j in ranked if j != cands[0]][:context],
-                               "similarity": round(row[cands[0]], 3), "diffs": diffs,
-                               "replaced": [d for d in diffs if d["replaced"]],
+                               "similarity": round(row[cands[0]], 3), "diffs": diffs, "replaced": replaced,
+                               # a season written as a month: INFO_LOSS by rule; asked nothing when nothing else differs
+                               "season_to_month": season, "rule_only": season and len(diffs) == 1,
                                "filter": None, "confirm": None, "kind": None, "kind_by": None})
         self._jobs = []
 
@@ -205,7 +213,7 @@ class FactDiff:
 
     # ---- 4. filter: FACT_BATCH pairs per question ----
     def filter_prompts(self, retry: bool = False) -> list[str]:
-        idx = [i for i, p in enumerate(self.pairs) if not retry or p["filter"] is None]
+        idx = [i for i, p in enumerate(self.pairs) if not p["rule_only"] and (not retry or p["filter"] is None)]
         self._jobs = [idx[i:i + self.batch] for i in range(0, len(idx), self.batch)]
         out = []
         for job in self._jobs:
@@ -238,7 +246,8 @@ class FactDiff:
     def confirm_candidates(self) -> list[int]:
         # a filter answer still unreadable after the retry passes the pair on
         return [i for i, p in enumerate(self.pairs)
-                if (p["filter"] in ("B", None) or self._direct(p)) and not self._already_in_old(p)]
+                if not p["rule_only"] and (p["filter"] in ("B", None) or self._direct(p))
+                and not self._already_in_old(p)]
 
     def confirm_prompts(self, retry: bool = False) -> list[str]:
         self._jobs = [i for i in self.confirm_candidates() if not retry or self.pairs[i]["confirm"] is None]
@@ -253,10 +262,12 @@ class FactDiff:
 
     # ---- 6. one replaced slot at most; 7. the kind of the replaced element ----
     def kept(self) -> list[int]:
-        return [i for i, p in enumerate(self.pairs) if p["confirm"] == "B" and len(p["replaced"]) <= 1]
+        return [i for i, p in enumerate(self.pairs)
+                if p["rule_only"] or (p["confirm"] == "B" and len(p["replaced"]) <= 1)]
 
     def kind_prompts(self, retry: bool = False) -> list[str]:
-        self._jobs = [i for i in self.kept() if not retry or self.pairs[i]["kind"] is None]
+        self._jobs = [i for i in self.kept() if not self.pairs[i]["season_to_month"]
+                      and (not retry or self.pairs[i]["kind"] is None)]
         return [FACT_KIND_PROMPT.format(old=self.pairs[i]["old"]["text"], new=self.pairs[i]["new"]["text"])
                 + (C.CHECK_RETRY_NOTE if retry else "") for i in self._jobs]
 
@@ -274,7 +285,9 @@ class FactDiff:
         out, seen = [], set()
         for i in self.kept():
             p = self.pairs[i]
-            if p["kind"] is None:
+            if p["season_to_month"]:
+                p["kind"], p["kind_by"] = "INFO_LOSS", "value"
+            elif p["kind"] is None:
                 p["kind"], p["kind_by"] = self._fallback_kind(p), "node_type"
             r = p["replaced"][0] if p["replaced"] else None
             key = (r["old_node"], r["new_node"]) if r else (p["old"]["text"], p["new"]["text"])
@@ -282,7 +295,8 @@ class FactDiff:
                 continue
             seen.add(key)
             origins = p["old"]["origins"] or p["new"]["origins"]
-            out.append({"rule": "fact_pair", "label": p["kind"], "decided_by": p["kind_by"],
+            out.append({"rule": "fact_season_to_month" if p["season_to_month"] else "fact_pair",
+                        "label": p["kind"], "decided_by": p["kind_by"],
                         "old": p["old"]["text"], "new": p["new"]["text"],
                         "replaced": [r["slot"], r["old"], r["new"]] if r else None,
                         "slots": [d["slot"] for d in p["diffs"]], "similarity": p["similarity"],
@@ -309,7 +323,9 @@ class FactDiff:
                 **{f"fact_confirm_{x}": sum(ps[i]["confirm"] == x for i in conf) for x in "ABC"},
                 "fact_confirm_unanswered": sum(ps[i]["confirm"] is None for i in conf),
                 "fact_multi_slot_dropped": sum(1 for p in ps if p["confirm"] == "B" and len(p["replaced"]) > 1),
-                "fact_kind_asked": len(self.kept()),
+                "fact_kind_asked": sum(1 for i in self.kept() if not ps[i]["season_to_month"]),
                 "fact_kind_fallback": sum(1 for i in self.kept() if ps[i]["kind_by"] == "node_type"),
+                "fact_season_to_month": sum(1 for i in self.kept() if ps[i]["season_to_month"]),
+                "fact_season_to_month_unasked": sum(1 for p in ps if p["rule_only"]),
                 "citations_lost": sum(1 for m in getattr(self.go, "citations", {})
                                       if m not in getattr(self.gn, "citations", {}))}

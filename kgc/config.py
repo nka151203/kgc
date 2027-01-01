@@ -22,6 +22,9 @@ EDIT_SCOPE = "split"         # "split": one call per side of an edit, its change
                              # sentences (no leak between the two revisions);
                              # "joint": one call sees both sides; "section": two calls, whole old / new section;
                              # "hunks": two calls, changed sentences without context (ablations)
+ATOMIC_FACTS = True          # split: each request in two calls (ATOM, arXiv 2510.22590): the passages -> short
+                             # self-contained atomic statements -> facts of all of them in one call; False = one
+                             # call, passages -> facts (ablation). Years are still grounded in the passages
 CONTEXT_SENTENCES = 1        # split / joint: unchanged sentences shown around each change, as context (no facts)
 CHUNK_TOKENS = 1200          # MiniRAG chunk size (tiktoken gpt-4o tokens); split / joint: old + new text of
                              # one group of changes
@@ -31,8 +34,8 @@ EXTRACT_TEMPERATURE = 0.0    # temperature of each extraction request (greedy: t
                              # facts); None = not sent, the server's default
 
 # ---- deciding the labels from the two graphs ----
-DECIDE = "facts"             # "facts": fact pairs of the two graphs only, no sentence (kgc/factdiff.py);
-                             # "rules": the graph rules with yes/no questions and CONFIRM (kgc/graphdiff.py, ablation)
+DECIDE = "facts"             # "facts": fact pairs of the two graphs only, no sentence (kgc/decision/factdiff.py);
+                             # "rules": the graph rules with yes/no questions and CONFIRM (kgc/ablations/rules/graphdiff.py, ablation)
 FACT_PAIR_MIN_COS = 0.6      # facts: a revised fact is a candidate of an original fact at or above this cosine
 FACT_TOP_K = 3               # facts: candidates per original fact (closest first; the closest is compared slot by slot)
 FACT_REPLACED_COS = 0.8      # facts: a different slot (not the relation) is REPLACED when its values contradict
@@ -47,14 +50,14 @@ CHECK_RETRY_NOTE_BATCH = "\n\nReply with one line per item: the item number, a s
 # ---- --decide rules (ablation): confirmation and paraphrase gate ----
 CONFIRM = True               # after the graph rules: every finding with a label (not a lost citation) is shown to
                              # the SLM with its sentences, one multiple-choice question (A same / B contradicted /
-                             # C lost); only B keeps it (kgc/confirm.py). No finding left -> PARAPHRASE
+                             # C lost); only B keeps it (kgc/ablations/rules/confirm.py). No finding left -> PARAPHRASE
 PARAPHRASE_GATE = False      # ablation (replaced by CONFIRM): True = a section the gate finds a paraphrase gets
                              # PARAPHRASE and no conflict rule is asked. The two graphs only (no text, no SLM),
                              # names matched with NODE_ASK_THRESHOLD (cosine) and NODE_FUZZY_THRESHOLD (fuzzy) below
 PARAPHRASE_TAU = 0.8         # S = share of original typed nodes matched * (no value changed) >= this -> PARAPHRASE.
                              # Fixed, not tuned on the gold labels (the AUC of S is reported, it does not depend on it)
 
-# ---- graph diff (kgc/graphdiff.py) ----
+# ---- graph diff (kgc/ablations/rules/graphdiff.py) ----
 NODE_ASK_THRESHOLD = 0.75    # graph alignment: an original-only and a revised-only node whose names have an
                              # embedding cosine above this -> one yes/no SLM question ("same entity?")
 NODE_FUZZY_THRESHOLD = 0.5   # ... and whose normalized names (canon_name) also have a character fuzzy score

@@ -38,7 +38,7 @@ def build_verify_prompt(title: str, section: str, hunks_text: str, cands: list[d
     """``notes`` (--label kg): one KG note per claim, shown with KG_CLAIM_TEMPLATE;
     without notes the prompt is the --label llm one, unchanged."""
     from common.labels import render_definitions
-    from .prompts import CLAIM_TEMPLATE, KG_CLAIM_TEMPLATE, VERIFY_PROMPT
+    from kgc.ablations.llm_label.prompts import CLAIM_TEMPLATE, KG_CLAIM_TEMPLATE, VERIFY_PROMPT
     mentions = mentions or [{} for _ in cands]
     blocks = []
     for k, (c, ctx, m) in enumerate(zip(cands, context, mentions), 1):

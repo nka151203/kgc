@@ -1,6 +1,6 @@
 """
 Paraphrase gate (--label kg, --paraphrase-gate): is the revision of a changed
-section a paraphrase? Run before the conflict rules of kgc/graphdiff.py: a
+section a paraphrase? Run before the conflict rules of kgc/ablations/rules/graphdiff.py: a
 PARAPHRASE section gets that label and no rule is asked; a NOT_PARAPHRASE
 section goes on to the rules, and when they find nothing the gate's own
 evidence gives the label (fallback_finding).
@@ -15,7 +15,7 @@ entities matched. Adapted to this task:
   * the units are the typed nodes of the original graph (PERSON, LOCATION,
     EVENT, dates, quantities); OTHER phrases and the relations are the wording
     (EmbPairSim also finds relations add noise) and are left out;
-  * a date or a quantity is matched by its normalized value (kgc/values.py:
+  * a date or a quantity is matched by its normalized value (kgc/graph/values.py:
     compatible -> kept, a month replaced by a season that holds it is the same;
     only incompatible values of the same kind -> changed, a conflict);
   * a name is matched by the same normalized name, or by a revised node of a
@@ -33,10 +33,10 @@ from __future__ import annotations
 
 import re
 
-from . import config as C
-from .graph import _dot, _unit
-from .graphdiff import _node, _pair_type, _verdict, fuzzy_score
-from .minirag import TYPE_TO_LABEL, EntityGraph
+from kgc import config as C
+from kgc.util import _dot, _unit
+from kgc.ablations.rules.graphdiff import _node, _pair_type, _verdict, fuzzy_score
+from kgc.graph.entity_graph import TYPE_TO_LABEL, EntityGraph
 
 _DIGITS = re.compile(r"\d+")
 _UNIT_TYPES = ("person", "location", "event", "time", "quantity")
@@ -130,3 +130,37 @@ class ParaphraseCheck:
     def stats(self) -> dict:
         r = self.result()
         return {"paraphrase_checked": 1, "paraphrase_sections": int(r["label"] == "PARAPHRASE")}
+
+
+def paraphrase_report(annotations, para_section, gate, tau) -> dict:
+    """How well the gate's score S separates PARAPHRASE from the other labels on
+    the changed paragraphs of the checked sections (each paragraph gets the S of
+    its section): ROC-AUC and average precision (PR-AUC) do not depend on tau;
+    precision / recall / F1 of PARAPHRASE at tau."""
+    pts = []
+    for a in annotations:
+        if a["text_old"] == a["text_new"]:
+            continue
+        key = (a["doc_key"], a["rev_new_id"], para_section.get((a["doc_key"], a["rev_new_id"], int(a["paragraph_idx"]))))
+        pc = gate.get(key)
+        if pc is not None:
+            pts.append((pc.result()["score"], pc.is_paraphrase, a["error_type"] == "PARAPHRASE"))
+    pos = [s for s, _, y in pts if y]
+    neg = [s for s, _, y in pts if not y]
+    auc = (sum((p > n) + 0.5 * (p == n) for p in pos for n in neg) / (len(pos) * len(neg))
+           if pos and neg else None)
+    ap, tp = 0.0, 0
+    for i, (s, _, y) in enumerate(sorted(pts, key=lambda x: -x[0]), 1):
+        if y:
+            tp += 1
+            ap += tp / i
+    ap = ap / len(pos) if pos else None
+    tp = sum(g and y for _, g, y in pts)
+    npred = sum(g for _, g, _ in pts)
+    prec = tp / npred if npred else 0.0
+    rec = tp / len(pos) if pos else 0.0
+    return {"tau": tau, "sections": len(gate), "paraphrase_sections": sum(pc.is_paraphrase for pc in gate.values()),
+            "paragraphs": len(pts), "gold_paraphrase": len(pos),
+            "roc_auc": None if auc is None else round(auc, 4), "pr_auc": None if ap is None else round(ap, 4),
+            "precision": round(prec, 4), "recall": round(rec, 4),
+            "f1": round(2 * prec * rec / (prec + rec), 4) if prec + rec else 0.0}

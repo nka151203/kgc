@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 
-from .graph import norm
+from kgc.util import norm
 
 CONTRADICTIONS = {"TIME_CONFLICT", "PERSON_CONFLICT", "EVENT_CONFLICT", "QUANTITY_CONFLICT", "LOCATION_CONFLICT"}
 
@@ -18,7 +18,7 @@ def diagnostics(gold: dict, records: list[dict], para_section: dict, para_preds:
     "candidates": [{"kind","fields","old","new","verdict","type","n_context"}], "pred", "extract_failed"};
     para_section: gold paragraph -> its section (as the projection places it);
     para_preds: projected paragraph predictions."""
-    from .graph import _contains
+    from kgc.util import _contains
     rec = {r["key"]: r for r in records}
 
     def rec_of(k):
@@ -156,7 +156,7 @@ def print_report(report: dict) -> None:
               "extraction_parse_failures", "verify_parse_failures", "request_failures", "check_failures"):
         if k in run:
             print(f"  {k}: {run[k]}")
-    if run.get("kg") and run.get("label") != "kg":          # --label llm: fact KG (kgc/graph.py)
+    if run.get("kg") and run.get("label") != "kg":          # --label llm: fact KG (kgc/ablations/llm_label/doc_kg.py)
         g = run["kg"]
         print(f"  KG: {g['entity_nodes']} entity nodes, {g['chunk_nodes']} chunk nodes, "
               f"{g['mentioned_in_edges']} mentioned_in edges; facts {g['raw_facts']} -> {g['merged_facts']} "
@@ -180,7 +180,8 @@ def print_report(report: dict) -> None:
               f"unreadable={g.get('fact_confirm_unanswered', 0)}")
         print(f"  kept: {g.get('fact_kind_asked', 0)} pairs (B, at most one replaced slot; "
               f"{g.get('fact_multi_slot_dropped', 0)} dropped with several), kind by node type "
-              f"{g.get('fact_kind_fallback', 0)}; citations lost {g.get('citations_lost', 0)}")
+              f"{g.get('fact_kind_fallback', 0)}; season -> month INFO_LOSS {g.get('fact_season_to_month', 0)} "
+              f"({g.get('fact_season_to_month_unasked', 0)} by rule alone); citations lost {g.get('citations_lost', 0)}")
     elif run.get("label") == "kg" and run.get("graph"):     # --decide rules: two small graphs per edit
         g = run["graph"]
         print(f"  graphs: {g.get('old_nodes', 0)} old / {g.get('new_nodes', 0)} new nodes, "

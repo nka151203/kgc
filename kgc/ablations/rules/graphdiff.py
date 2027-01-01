@@ -1,9 +1,9 @@
 """
 Labels from the diff of two small graphs (--label kg). With the paraphrase gate on
-(kgc/paraphrase.py, the default), only the sections it finds NOT_PARAPHRASE are
+(kgc/ablations/rules/paraphrase.py, the default), only the sections it finds NOT_PARAPHRASE are
 compared here.
 
-For one changed section, the small LM has extracted (kgc/facts.py, or MiniRAG
+For one changed section, the small LM has extracted (kgc/extraction/facts.py, or MiniRAG
 records with --extract records) a graph of the original side G_old (the old
 section) and one of the revised side G_new (the new section), from the changed
 sentences only (no infobox in the prompt).
@@ -14,7 +14,7 @@ sentences only (no infobox in the prompt).
   decides only from typed values (normalized dates, numbers with a unit), all
   else is a yes/no question to the SLM with the original and revised sentence.
 
-  1. merge nodes   a node is its normalized name (kgc/minirag.py canon_name:
+  1. merge nodes   a node is its normalized name (kgc/graph/entity_graph.py canon_name:
                    NFC, no punctuation, collapsed spaces, upper case): only
                    identical normalized names are one node, inside a graph and
                    between the two graphs. No fuzzy score, no LM.
@@ -51,7 +51,7 @@ sentences only (no infobox in the prompt).
                    stated with a time / location on both sides: qualifiers that
                    agree are matched first, the rest paired (one left on each
                    side, or the same time / the same place). Times are compared
-                   by value (kgc/values.py, the same comparison as a date
+                   by value (kgc/graph/values.py, the same comparison as a date
                    object): they differ -> TIME_CONFLICT. Two places: "same
                    place?" -> "no" -> LOCATION_CONFLICT. A qualifier on one side
                    only gives no conflict (the removal rule may ask about it).
@@ -76,13 +76,13 @@ import difflib
 import re
 from collections import defaultdict
 
-from . import config as C
-from .graph import _dot, _unit
-from .minirag import TYPE_TO_LABEL, EntityGraph, canon_name
+from kgc import config as C
+from kgc.util import _dot, _unit
+from kgc.graph.entity_graph import TYPE_TO_LABEL, EntityGraph, canon_name
 from common.diff import split_sentences
-from .prompts import (DELETED_TEXT, NONE_TEXT, SAME_ENTITY_PROMPT, SAME_PLACE_PROMPT, SAME_RELATION_PROMPT,
+from kgc.ablations.rules.prompts import (DELETED_TEXT, NONE_TEXT, SAME_ENTITY_PROMPT, SAME_PLACE_PROMPT, SAME_RELATION_PROMPT,
                       STILL_STATED_PROMPT)
-from .values import compatible, date_numbers, date_tagged, decide, parse_value, time_shift
+from kgc.graph.values import compatible, date_numbers, date_tagged, decide, parse_value, time_shift
 
 
 def fuzzy_score(a: str, b: str) -> float:
@@ -140,7 +140,7 @@ def _verdict(old, new):
     False (they differ), "info_loss" (a season replaced by a month: the month has
     no ground in the original), None (code cannot tell). A month replaced by a
     season that holds it is the same ("tháng 12/1974" -> "mùa khô 1974"), one
-    outside it differs; the year must match (kgc/values.py time_shift)."""
+    outside it differs; the year must match (kgc/graph/values.py time_shift)."""
     shift = time_shift(old, new)
     if shift is not None:
         return {"paraphrase": True, "conflict": False, "info_loss": "info_loss"}[shift]
@@ -823,20 +823,3 @@ class SectionDiff:
 
 def _first(hunks) -> int | None:
     return min(hunks) if hunks else None
-
-
-def section_labels(findings: list[dict], single: bool = False) -> list[str]:
-    """The labels of a section, in the order of the findings. ``single`` (the
-    default of every method, common/config.py MULTI_LABEL): only one, the label
-    the most findings give; on a tie the one found in the earliest hunk (the
-    first in the text), then the first found. No rule or label is preferred."""
-    labels = list(dict.fromkeys(f["label"] for f in findings if f["label"]))
-    if not single or len(labels) <= 1:
-        return labels
-    inf = float("inf")
-
-    def key(lab):
-        fs = [f for f in findings if f["label"] == lab]
-        first = min((f["hunk"] for f in fs if f.get("hunk") is not None), default=inf)
-        return (-len(fs), first, labels.index(lab))
-    return [min(labels, key=key)]
